@@ -202,3 +202,118 @@ def claude_log(homes: tuple[Path, Path], repo: Path) -> Path:
 def codex_log(homes: tuple[Path, Path], repo: Path) -> Path:
     path = homes[1] / "sessions" / "2026" / "12" / "19" / f"rollout-2026-12-19T10-00-00-{CODEX_SID}.jsonl"
     return write_jsonl(path, codex_entries(str(repo)))
+
+
+# ------------------------------------------------- Codex 0.170-era schema
+
+CODEX170_SID = "0199ffff-1111-7222-8333-444444444444"
+
+
+def x_line(kind: str, payload: dict[str, Any]) -> dict[str, Any]:
+    return {"timestamp": TS, "ordinal": 0, "type": kind, "payload": payload}
+
+
+def x_msg(role: str, *texts: str, provenance: list[str] | None = None) -> dict[str, Any]:
+    ctype = "output_text" if role == "assistant" else "input_text"
+    payload: dict[str, Any] = {"type": "message", "id": "msg", "role": role,
+                               "content": [{"type": ctype, "text": t} for t in texts]}
+    if provenance is not None:
+        payload["internal_chat_message_metadata_passthrough"] = {
+            "turn_id": "turn-1",
+            "content_item_metadata": [{"provenance": {"type": p, "hook": False}} for p in provenance],
+        }
+    return x_line("response_item", payload)
+
+
+def x_item(item: dict[str, Any]) -> dict[str, Any]:
+    return x_line("event_msg", {"type": "item_completed", "thread_id": CODEX170_SID, "turn_id": "turn-1",
+                                "item": item, "started_at_ms": 1, "completed_at_ms": 2})
+
+
+def x_exec_call(call_id: str, code: str = "await shell('ls')") -> dict[str, Any]:
+    return x_line("response_item", {"type": "custom_tool_call", "id": "ctc", "status": "completed",
+                                    "call_id": call_id, "name": "exec", "input": code})
+
+
+def x_exec_output(call_id: str, *texts: str) -> dict[str, Any]:
+    return x_line("response_item", {"type": "custom_tool_call_output", "id": "out", "call_id": call_id,
+                                    "output": [{"type": "input_text", "text": t} for t in texts]})
+
+
+def x_command(item_id: str, script: str, cwd: str, exit_code: int = 0, output: str = "",
+              parsed: list[dict[str, Any]] | None = None, status: str | None = None) -> dict[str, Any]:
+    return x_item({
+        "type": "CommandExecution", "id": item_id, "process_id": "123",
+        "command": ["/bin/bash", "-lc", script], "cwd": cwd,
+        "parsed_cmd": parsed if parsed is not None else [{"type": "unknown", "cmd": script}],
+        "source": "unifiedExecStartup",
+        "status": status or ("completed" if exit_code == 0 else "failed"),
+        "aggregated_output": output, "exit_code": exit_code, "duration": {"secs": 0, "nanos": 1},
+    })
+
+
+def x_token_count(primary: float = 0.0, reached: Any = None, spend: Any = None) -> dict[str, Any]:
+    return x_line("event_msg", {"type": "token_count", "info": None, "rate_limits": {
+        "limit_id": "codex", "limit_name": None,
+        "primary": {"used_percent": primary, "window_minutes": 300, "resets_at": 1},
+        "secondary": {"used_percent": 1.0, "window_minutes": 10080, "resets_at": 2},
+        "credits": {"has_credits": False, "unlimited": False, "balance": "0"},
+        "individual_limit": None, "spend_control_reached": spend, "plan_type": "plus",
+        "rate_limit_reached_type": reached}})
+
+
+HARNESS_TEXT = "Harness note: you are running inside an automated environment. Be careful."
+GOAL_170 = "Investigate the flaky upload test and fix it"
+
+
+def codex170_entries(cwd: str) -> list[dict[str, Any]]:
+    """Mirrors the 0.170 rollout structure: provenance-tagged messages, item_completed
+    UserMessage/AgentMessage/CommandExecution items, and code-mode `exec` wrappers."""
+    return [
+        x_line("session_meta", {
+            "account_scoped": True, "session_id": CODEX170_SID, "id": CODEX170_SID, "timestamp": TS,
+            "cwd": cwd, "runtime_workspace_roots": [cwd], "originator": "codex_exec", "cli_version": "0.170.0",
+            "base_instructions": {"text": "base", "provenance": {"type": "model"}}}),
+        x_line("event_msg", {"type": "task_started", "turn_id": "turn-1"}),
+        x_msg("developer", "developer instructions", provenance=["harness"]),
+        x_msg("user", HARNESS_TEXT, provenance=["harness"]),
+        x_line("turn_context", {"turn_id": "turn-1", "cwd": cwd, "model": "gpt-x"}),
+        x_msg("user", GOAL_170, provenance=["user"]),
+        x_item({"type": "UserMessage", "id": "u1", "content": [{"type": "text", "text": GOAL_170, "text_elements": []}]}),
+        x_item({"type": "AgentMessage", "id": "a1", "content": [{"type": "Text", "text": "Looking at the tests."}], "phase": "commentary"}),
+        x_msg("assistant", "Looking at the tests."),
+        # wrapper 1: one command, successful read via parsed_cmd
+        x_exec_call("call_A", "const r = await shell('cat src/upload.py tests/test_upload.py');"),
+        x_command("item_1", "cat src/upload.py tests/test_upload.py", cwd,
+                  parsed=[{"type": "read", "cmd": "cat src/upload.py", "name": "upload.py", "path": "src/upload.py"},
+                          {"type": "read", "cmd": "cat tests/test_upload.py", "name": "test_upload.py",
+                           "path": "tests/test_upload.py"}],
+                  output="def upload(): ..."),
+        x_exec_output("call_A", "Script completed\nWall time 0.1s", "def upload(): ..."),
+        x_token_count(),
+        # wrapper 2: two commands; the test run fails with exit code 1
+        x_exec_call("call_B", "await shell('rg retry src'); await shell('pytest -q tests/test_upload.py');"),
+        x_command("item_2", "rg retry src", cwd,
+                  parsed=[{"type": "search", "cmd": "rg retry src", "query": "retry", "path": "src"}],
+                  output="src/upload.py: retry = 3"),
+        x_command("item_3", "pytest -q tests/test_upload.py", cwd, exit_code=1,
+                  output="F\nFAILED tests/test_upload.py::test_retry - TimeoutError\n1 failed"),
+        x_exec_output("call_B", "Script failed", "Exit code: 1"),
+        # wrapper 3: web search only (no CommandExecution children)
+        x_exec_call("call_C", "await web.search('flaky upload timeout')"),
+        x_item({"type": "Extension", "kind": "web.search", "id": "ext1", "query": "q", "results": []}),
+        x_exec_output("call_C", "Script completed", "3 results"),
+        x_item({"type": "Reasoning", "id": "r1", "summary_text": [], "raw_content": []}),
+        x_item({"type": "AgentMessage", "id": "a2", "content": [{"type": "Text", "text":
+                "The retry test times out.\n\nNext steps:\n- Raise the upload timeout\n- Re-run the test"}],
+                "phase": "final_answer"}),
+        x_msg("assistant", "The retry test times out.\n\nNext steps:\n- Raise the upload timeout\n- Re-run the test"),
+        x_token_count(),
+        x_line("event_msg", {"type": "task_complete", "turn_id": "turn-1", "last_agent_message": "x"}),
+    ]
+
+
+@pytest.fixture
+def codex170_log(homes: tuple[Path, Path], repo: Path) -> Path:
+    path = homes[1] / "sessions" / "2026" / "12" / "19" / f"rollout-2026-12-19T11-00-00-{CODEX170_SID}.jsonl"
+    return write_jsonl(path, codex170_entries(str(repo)))

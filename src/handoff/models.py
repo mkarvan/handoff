@@ -2,22 +2,38 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
 ToolName = Literal["claude", "codex"]
-CallKind = Literal["shell", "edit", "read", "todo", "other"]
+# shell: a command run in a shell; edit: a file-editing tool; read: a file read;
+# search: a glob/grep-style lookup (patterns, not confirmed files); todo: plan tools.
+CallKind = Literal["shell", "edit", "read", "search", "todo", "other"]
+LimitSource = Literal["structured", "error", "assistant"]
 
-# Strong signals are trusted anywhere (including plain assistant text).
-STRONG_LIMIT_RE = re.compile(
-    r"hit your (?:usage )?limit|usage limit (?:reached|exceeded)|"
-    r"(?:5-hour|weekly|session|opus) limit reached|limit reached\s*[·|∙-]\s*resets|"
-    r"rate_limit_exceeded|insufficient_quota|usage_limit_reached",
+# Bounds that keep memory flat on very large logs.
+MAX_OUTPUT_CHARS = 4000  # tail of each tool output kept for failure excerpts
+MAX_ASSISTANT_TEXTS = 20  # most recent assistant messages kept (all are counted)
+MAX_ASSISTANT_CHARS = 8000
+MAX_PROMPT_CHARS = 8000
+MAX_PROMPTS = 200
+MAX_LIMIT_EVIDENCE = 20
+MAX_SUMMARY_CHARS = 2000
+
+# Assistant text only counts when the *whole* message looks like a limit banner, so a long
+# reply that quotes or discusses "usage limit reached" is not evidence.
+ASSISTANT_LIMIT_RE = re.compile(
+    r"^(?:api error:?\s*)?(?:you've|you have) hit your (?:usage |session |weekly )?limit\b.*$|"
+    r"^(?:[\w-]+ )?(?:usage )?limit reached\s*[·|∙-]\s*resets\b.*$|"
+    r"^(?:claude )?usage limit (?:reached|exceeded)\b[^`\"'\n]*$",
     re.IGNORECASE,
 )
+ASSISTANT_LIMIT_MAX_CHARS = 300
 # Broad signals are only trusted in error/system/event payloads.
 BROAD_LIMIT_RE = re.compile(
     r"rate[ _-]?limit|usage[ _-]?limit|quota|\b429\b|too many requests|hit your limit",
@@ -25,13 +41,96 @@ BROAD_LIMIT_RE = re.compile(
 )
 
 
+# ------------------------------------------------------------- safe accessors
+
+
+def as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def as_list(value: Any) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+def as_str(value: Any, default: str = "") -> str:
+    """Strings pass through; numbers are stringified; everything else is *default*."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return str(value)
+    return default
+
+
+def as_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str) and re.fullmatch(r"\s*-?\d{1,18}\s*", value):
+        return int(value)
+    return None
+
+
+def as_float(value: Any) -> float | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        f = float(value)
+    elif isinstance(value, str):
+        try:
+            f = float(value)
+        except ValueError:
+            return None
+    else:
+        return None
+    return f if math.isfinite(f) else None
+
+
+def bounded_tail(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
+    return text if len(text) <= limit else "…" + text[-limit:]
+
+
+def bounded_head(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def identity(*parts: Any) -> str:
+    """Stable, compact identity for a tool invocation (full content, not a clipped prefix)."""
+    raw = json.dumps(parts, sort_keys=True, default=str, ensure_ascii=False)
+    return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:24]
+
+
+def normalize_command(command: str) -> str:
+    return "\n".join(" ".join(ln.split()) for ln in command.strip().splitlines() if ln.strip())
+
+
+# ------------------------------------------------------------------- records
+
+
 @dataclass
 class ToolCall:
     id: str
     name: str
     kind: CallKind
-    summary: str  # command line, path, or short description
-    files: list[str] = field(default_factory=list)
+    summary: str  # command line, path, or short description (display only)
+    files: list[str] = field(default_factory=list)  # files this call writes/edits
+    reads: list[str] = field(default_factory=list)  # files this call reads
+    searches: list[str] = field(default_factory=list)  # glob/grep patterns (not files)
+    cwd: str = ""  # working directory recorded for this call, if any
+    key: str = ""  # full normalized identity used for failure dedup
+
+    def __post_init__(self) -> None:
+        if not self.key:  # computed from the full summary, before display clipping
+            self.key = identity(self.name, self.kind, normalize_command(self.summary), self.cwd, self.files)
+        self.summary = bounded_head(self.summary, MAX_SUMMARY_CHARS)
+
+
+# Result provenance, weakest to strongest. Stronger evidence decides status on merge.
+RANK_TEXT = 0  # status sniffed from free-form output text
+RANK_OUTPUT = 1  # tool output with explicit metadata (exit_code / is_error flag)
+RANK_STRUCTURED = 2  # dedicated completion event (exec end, CommandExecution, patch end)
 
 
 @dataclass
@@ -39,10 +138,41 @@ class ToolResult:
     output: str
     exit_code: int | None = None
     is_error: bool = False
+    rank: int = RANK_OUTPUT
+    files: list[str] = field(default_factory=list)  # files confirmed changed by result metadata
+
+    def __post_init__(self) -> None:
+        self.output = bounded_tail(self.output)
 
     @property
     def failed(self) -> bool:
         return self.is_error or (self.exit_code is not None and self.exit_code != 0)
+
+
+def merge_result(prev: ToolResult | None, new: ToolResult) -> ToolResult:
+    """Combine two results for the same call id.
+
+    Stronger evidence (higher rank) decides the status. At equal rank, failure evidence
+    is sticky: a later plain success never erases an earlier recorded failure.
+    """
+    if prev is None:
+        return new
+    files = list(dict.fromkeys(prev.files + new.files))
+    if new.rank > prev.rank:
+        out = new.output or prev.output
+        return ToolResult(out, new.exit_code, new.is_error, new.rank, files)
+    if new.rank < prev.rank:
+        out = prev.output or new.output
+        if prev.failed and new.output and len(new.output) > len(prev.output):
+            out = new.output  # keep the more useful excerpt, but not the weaker status
+        return ToolResult(out, prev.exit_code, prev.is_error, prev.rank, files)
+    exit_code = new.exit_code if new.exit_code is not None else prev.exit_code
+    if prev.exit_code not in (None, 0) and exit_code == 0:
+        exit_code = prev.exit_code
+    out = new.output if new.output else prev.output
+    if prev.failed and not new.failed and prev.output:
+        out = prev.output
+    return ToolResult(out, exit_code, prev.is_error or new.is_error, new.rank, files)
 
 
 @dataclass
@@ -60,36 +190,91 @@ class Session:
     tool: ToolName
     path: Path
     id: str = ""
-    cwd: str = ""
+    cwd: str = ""  # first recorded working directory: the session's project identity
+    last_cwd: str = ""  # most recent working directory seen in the log
     git_branch: str = ""
     version: str = ""
     user_prompts: list[str] = field(default_factory=list)
-    assistant_texts: list[str] = field(default_factory=list)
+    prompt_count: int = 0
+    assistant_texts: list[str] = field(default_factory=list)  # most recent only
+    assistant_count: int = 0
     calls: list[ToolCall] = field(default_factory=list)
     results: dict[str, ToolResult] = field(default_factory=dict)
     todos: list[Todo] = field(default_factory=list)
     limit_evidence: list[str] = field(default_factory=list)
+    limit_confirmed: bool = False  # structured/error evidence, not just assistant text
     malformed_lines: int = 0
+    undecodable_lines: int = 0
 
-    def note_limit(self, text: str, *, trusted: bool) -> None:
-        """Record rate-limit evidence if *text* matches (broad regex only when trusted)."""
-        pattern = BROAD_LIMIT_RE if trusted else STRONG_LIMIT_RE
-        if text and pattern.search(text):
-            snippet = clip(" ".join(text.split()), 200)
-            if snippet not in self.limit_evidence:
-                self.limit_evidence.append(snippet)
+    def set_cwd(self, cwd: Any) -> None:
+        cwd = as_str(cwd)
+        if cwd:
+            self.cwd = self.cwd or cwd
+            self.last_cwd = cwd
+
+    def add_prompt(self, text: str) -> None:
+        self.prompt_count += 1
+        if len(self.user_prompts) < MAX_PROMPTS:
+            self.user_prompts.append(bounded_head(text, MAX_PROMPT_CHARS))
+        else:  # keep the first prompts (goal) and the most recent one
+            self.user_prompts[-1] = bounded_head(text, MAX_PROMPT_CHARS)
+
+    def add_assistant(self, text: str) -> None:
+        self.assistant_count += 1
+        self.assistant_texts.append(bounded_head(text, MAX_ASSISTANT_CHARS))
+        if len(self.assistant_texts) > MAX_ASSISTANT_TEXTS:
+            del self.assistant_texts[0]
+
+    def add_result(self, cid: str, result: ToolResult) -> ToolResult:
+        merged = merge_result(self.results.get(cid), result)
+        self.results[cid] = merged
+        return merged
+
+    def note_limit(self, text: str, *, source: LimitSource) -> None:
+        """Record rate-limit evidence.
+
+        structured: always recorded (caller already decided it is a limit event).
+        error: recorded when the broad regex matches an error/system payload.
+        assistant: recorded only when the whole short message looks like a limit banner.
+        """
+        if not text:
+            return
+        flat = " ".join(text.split())
+        if source == "error" and not BROAD_LIMIT_RE.search(flat):
+            return
+        if source == "assistant" and (
+            len(flat) > ASSISTANT_LIMIT_MAX_CHARS or not ASSISTANT_LIMIT_RE.match(flat)
+        ):
+            return
+        if source != "assistant":
+            self.limit_confirmed = True
+        snippet = clip(flat, 200)
+        if snippet not in self.limit_evidence:
+            self.limit_evidence.append(snippet)
+            del self.limit_evidence[:-MAX_LIMIT_EVIDENCE]
 
 
 def iter_jsonl(path: Path, session: Session | None = None) -> Iterator[dict[str, Any]]:
-    """Yield JSON objects from a JSONL file, skipping (and counting) malformed lines."""
-    with path.open("r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            line = line.strip()
-            if not line:
+    """Yield JSON objects from a JSONL file, skipping (and counting) malformed lines.
+
+    Lines that are not valid UTF-8 are decoded with replacement characters and counted
+    in ``session.undecodable_lines``; lines that are not JSON objects are skipped and
+    counted in ``session.malformed_lines``.
+    """
+    with path.open("rb") as fh:
+        for raw in fh:
+            raw = raw.strip()
+            if not raw:
                 continue
             try:
+                line = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                line = raw.decode("utf-8", errors="replace")
+                if session is not None:
+                    session.undecodable_lines += 1
+            try:
                 obj = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError):
                 obj = None
             if isinstance(obj, dict):
                 yield obj
