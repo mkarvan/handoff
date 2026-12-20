@@ -20,7 +20,7 @@ read in one pass.
 ## Install
 
 ```bash
-pipx install /path/to/handoff        # isolated, recommended
+pipx install handoff-md                  # isolated, recommended (the command is `handoff`)
 # or
 pip install -e /path/to/handoff      # editable, for development
 pip install -e '/path/to/handoff[test]' && pytest
