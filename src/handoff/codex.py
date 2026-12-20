@@ -9,16 +9,23 @@ items, content provenance metadata, and the ``exec`` custom tool).
 from __future__ import annotations
 
 import json
+import os
 import re
 import shlex
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from handoff.models import (
+    MAX_ASSISTANT_CHARS,
+    MAX_ASSISTANT_TEXTS,
+    MAX_PROMPT_CHARS,
+    MAX_PROMPTS,
     RANK_OUTPUT,
     RANK_STRUCTURED,
     RANK_TEXT,
+    Deadline,
     Session,
     Todo,
     ToolCall,
@@ -28,9 +35,10 @@ from handoff.models import (
     as_int,
     as_list,
     as_str,
+    bounded_head,
     identity,
     iter_jsonl,
-    normalize_command,
+    safe_json,
 )
 from handoff.shell import infer, patch_files
 
@@ -46,11 +54,20 @@ CONTEXT_PREFIXES = (
     "# AGENTS.md instructions",
     "# Context from my IDE setup",
 )
-EXIT_TEXT_RE = re.compile(r"(?:Exit code:|Process exited with code)\s*(-?\d+)")
+EXIT_TEXT_RE = re.compile(r"(?:Exit code:|Process exited with code)\s*(-?\d{1,9})\b")
 PATCH_FAIL_RE = re.compile(r"^\s*(?:error|failed|apply_patch verification failed|invalid patch)", re.I)
 SHELL_TOOLS = {"shell", "exec_command", "shell_command", "local_shell_call", "container.exec"}
 TEXT_BLOCKS = {"input_text", "output_text", "text", "Text"}
 SESSION_ID_RE = re.compile(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
+SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ash", "ksh"}
+SHELL_FLAG_RE = re.compile(r"-[a-z]*c[a-z]*")  # -c, -lc, -ic, -lic, ...
+RECORD_TYPES = {"session_meta", "turn_context", "event_msg", "response_item", "compacted"}
+MAX_HARNESS_TEXTS = 1000
+
+
+def filename_id(path: Path) -> str:
+    m = SESSION_ID_RE.search(path.stem)
+    return m.group(1) if m else ""
 
 
 def is_real_prompt(text: str) -> bool:
@@ -60,33 +77,40 @@ def is_real_prompt(text: str) -> bool:
 
 def _loads(raw: Any) -> Any:
     if isinstance(raw, str):
-        try:
-            return json.loads(raw)
-        except (json.JSONDecodeError, RecursionError):
-            return raw
+        data = safe_json(raw)
+        return raw if data is None and raw.strip() != "null" else data
     return raw
+
+
+def _block_text(b: Any) -> str:
+    if isinstance(b, str):
+        return b
+    if isinstance(b, dict):
+        btype = b.get("type")
+        if "type" not in b or (isinstance(btype, str) and btype in TEXT_BLOCKS):
+            t = b.get("text")
+            return t if isinstance(t, str) else ""
+    return ""
 
 
 def _blocks_text(content: Any) -> str:
     """Join the text of content blocks (``input_text``/``output_text``/``text``)."""
     if isinstance(content, str):
         return content
-    parts = []
-    for b in as_list(content):
-        if isinstance(b, str):
-            parts.append(b)
-        elif isinstance(b, dict) and (b.get("type") in TEXT_BLOCKS or "type" not in b):
-            t = b.get("text")
-            parts.append(t if isinstance(t, str) else "")
-    return "\n".join(p for p in parts if p)
+    return "\n".join(p for p in (_block_text(b) for b in as_list(content)) if p)
 
 
 def _command_of(cmd: Any) -> str:
+    """Display/identity text for a command: an argv list or a string.
+
+    ``[<shell>, "-lc", "<script>"]`` is unwrapped to the script only when argv[0] really is
+    a known shell and the flag is a shell command flag; anything else is shell-joined.
+    """
     if isinstance(cmd, list):
         argv = [as_str(c) for c in cmd]
-        # ["bash", "-lc", "<script>"] -> "<script>"
-        if len(argv) >= 3 and argv[-2] in ("-lc", "-c", "-ic", "-lic"):
-            return argv[-1]
+        if (len(argv) == 3 and os.path.basename(argv[0]) in SHELLS
+                and SHELL_FLAG_RE.fullmatch(argv[1])):
+            return argv[2]
         return shlex.join(argv)
     return as_str(cmd)
 
@@ -110,15 +134,51 @@ def _parse_output(raw: Any) -> ToolResult:
     return ToolResult(text, int(m.group(1)) if m else None, rank=RANK_TEXT)
 
 
+# A message is a list of (text, provenance) blocks; provenance "" means unknown.
+Blocks = list[tuple[str, str]]
+
+
+class _Stream:
+    """Bounded message stream: the first message plus a rolling buffer of recent ones."""
+
+    def __init__(self, keep_first: bool, recent: int) -> None:
+        self.keep_first = keep_first
+        self.first: Blocks | None = None
+        self.recent: deque[Blocks] = deque(maxlen=recent)
+        self.count = 0
+
+    def add(self, blocks: Blocks, limit: int) -> None:
+        blocks = [(bounded_head(t, limit), p) for t, p in blocks if t]
+        if not blocks:
+            return
+        self.count += 1
+        if self.keep_first and self.first is None:
+            self.first = blocks
+        else:
+            self.recent.append(blocks)
+
+    def items(self) -> list[Blocks]:
+        return ([self.first] if self.first is not None else []) + list(self.recent)
+
+
+def _prompts() -> _Stream:
+    return _Stream(True, MAX_PROMPTS - 1)
+
+
+def _agents() -> _Stream:
+    return _Stream(False, MAX_ASSISTANT_TEXTS)
+
+
 @dataclass
 class _State:
-    ev_user: list[str] = field(default_factory=list)  # legacy event_msg.user_message
-    item_user: list[str] = field(default_factory=list)  # item_completed UserMessage
-    ri_user: list[str] = field(default_factory=list)  # response_item user messages
+    item_user: _Stream = field(default_factory=_prompts)  # item_completed UserMessage
+    ev_user: _Stream = field(default_factory=_prompts)  # legacy event_msg.user_message
+    ri_user: _Stream = field(default_factory=_prompts)  # response_item user messages
     harness_texts: set[str] = field(default_factory=set)
-    ev_agent: list[str] = field(default_factory=list)
-    item_agent: list[str] = field(default_factory=list)
-    ri_agent: list[str] = field(default_factory=list)
+    item_agent: _Stream = field(default_factory=_agents)
+    ev_agent: _Stream = field(default_factory=_agents)
+    ri_agent: _Stream = field(default_factory=_agents)
+    plans: dict[str, list[Todo]] = field(default_factory=dict)  # update_plan calls awaiting a result
     calls: dict[str, ToolCall] = field(default_factory=dict)  # internal id -> call
     latest: dict[str, str] = field(default_factory=dict)  # raw call id -> newest internal id
     shell_ids: set[str] = field(default_factory=set)  # raw ids of function-call shell tools
@@ -128,9 +188,10 @@ class _State:
 
 
 class _Parser:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, deadline: Deadline | None = None) -> None:
         self.s = Session(tool="codex", path=path)
         self.st = _State()
+        self.deadline = deadline
 
     # ------------------------------------------------------------ bookkeeping
 
@@ -152,12 +213,14 @@ class _Parser:
 
     def parse(self) -> Session:
         s = self.s
-        for entry in iter_jsonl(s.path, s):
+        for entry in iter_jsonl(s.path, s, self.deadline):
             kind = entry.get("type")
             payload = as_dict(entry.get("payload"))
+            if isinstance(kind, str) and kind in RECORD_TYPES and "payload" in entry:
+                s.records += 1
             if kind == "session_meta":
                 meta = as_dict(payload.get("meta")) or payload
-                s.id = s.id or as_str(meta.get("id")) or as_str(meta.get("session_id"))
+                s.record_id(as_str(meta.get("id")) or as_str(meta.get("session_id")))
                 s.set_cwd(meta.get("cwd"))
                 s.version = as_str(meta.get("cli_version")) or s.version
                 s.git_branch = as_str(as_dict(meta.get("git")).get("branch")) or s.git_branch
@@ -172,18 +235,48 @@ class _Parser:
         self._finish()
         return s
 
+    def _user_text(self, blocks: Blocks) -> str:
+        """Join the blocks of one user message, dropping harness/tool/model provenance and
+        (when provenance is unknown) context injections and known harness texts."""
+        kept = []
+        for text, prov in blocks:
+            text = text.strip()
+            if prov == "user":
+                kept.append(text)
+            elif prov:
+                continue
+            else:
+                for h in self.st.harness_texts:  # a flattened message may embed harness text
+                    if h in text:
+                        text = text.replace(h, "").strip()
+                if is_real_prompt(text):
+                    kept.append(text)
+        return "\n".join(t for t in kept if t)
+
     def _finish(self) -> None:
         s, st = self.s, self.st
-        prompts = st.ev_user or st.item_user or st.ri_user
-        for p in prompts:
-            if p not in st.harness_texts:
-                s.add_prompt(p)
-        for t in st.ev_agent or st.item_agent or st.ri_agent:
+        # Completed items are the most precise record; legacy events and raw response
+        # items are fallbacks for older rollouts.
+        stream = next((x for x in (st.item_user, st.ev_user, st.ri_user) if x.count), st.ri_user)
+        dropped = 0
+        for blocks in stream.items():
+            text = self._user_text(blocks)
+            if text:
+                s.add_prompt(text)
+            else:
+                dropped += 1
+        s.prompt_count = max(len(s.user_prompts), stream.count - dropped)
+        agents = next((x for x in (st.item_agent, st.ev_agent, st.ri_agent) if x.count), st.ri_agent)
+        for blocks in agents.items():
+            t = "\n".join(b for b, _ in blocks)
             s.add_assistant(t)
             s.note_limit(t, source="assistant")
+        s.assistant_count = agents.count
+        # Unanswered plan updates are intentions, not confirmed state.
+        if st.plans:
+            s.unconfirmed_todos = list(st.plans.values())[-1]
         if not s.id:
-            m = SESSION_ID_RE.search(s.path.stem)
-            s.id = m.group(1) if m else s.path.stem
+            s.id = filename_id(s.path) or s.path.stem
 
     # ------------------------------------------------------------ response items
 
@@ -204,26 +297,28 @@ class _Parser:
         if role == "assistant":
             text = _blocks_text(content).strip()
             if text:
-                self.st.ri_agent.append(text)
+                self.st.ri_agent.add([(text, "")], MAX_ASSISTANT_CHARS)
             return
         if role != "user":
             return
         meta = as_list(as_dict(payload.get("internal_chat_message_metadata_passthrough")).get("content_item_metadata"))
-        blocks = content if isinstance(content, list) else [{"type": "input_text", "text": as_str(content)}]
-        kept = []
+        self.st.ri_user.add(self._blocks(content, meta), MAX_PROMPT_CHARS)
+
+    def _blocks(self, content: Any, meta: list[Any] | None = None) -> Blocks:
+        """Per-block (text, provenance); non-user provenance texts are remembered as harness."""
+        meta = meta or []
+        blocks = content if isinstance(content, list) else [as_str(content)]
+        out: Blocks = []
         for i, block in enumerate(blocks):
-            text = _blocks_text([block]).strip()
+            text = _block_text(block).strip()
             if not text:
                 continue
-            prov = as_str(as_dict(as_dict(meta[i]).get("provenance")).get("type")) if i < len(meta) else ""
-            if prov == "user":
-                kept.append(text)
-            elif prov:  # harness / tool / model provenance is never a user prompt
-                self.st.harness_texts.add(text)
-            elif is_real_prompt(text):  # no provenance: legacy prefix filtering
-                kept.append(text)
-        if kept:
-            self.st.ri_user.append("\n".join(kept))
+            prov_src = meta[i] if i < len(meta) else block
+            prov = as_str(as_dict(as_dict(prov_src).get("provenance")).get("type"))
+            if prov and prov != "user" and len(self.st.harness_texts) < MAX_HARNESS_TEXTS:
+                self.st.harness_texts.add(bounded_head(text, MAX_PROMPT_CHARS))
+            out.append((text, prov))
+        return out
 
     def _function_call(self, payload: dict[str, Any]) -> None:
         s = self.s
@@ -231,35 +326,40 @@ class _Parser:
         raw_id = as_str(payload.get("call_id")) or as_str(payload.get("id"))
         args = _loads(payload.get("arguments", payload.get("action", {})))
         args = args if isinstance(args, dict) else {"input": args}
+        cwd = as_str(args.get("workdir")) or as_str(args.get("working_directory")) or as_str(args.get("cwd")) \
+            or s.last_cwd
+        full_args = json.dumps(args, sort_keys=True, default=str)
         if name == "update_plan":
             plan = as_list(args.get("plan"))
-            s.todos = [
+            todos = [
                 Todo(as_str(p.get("step")), as_str(p.get("status"), "pending") or "pending")
                 for p in plan
                 if isinstance(p, dict) and as_str(p.get("step"))
             ]
-            self._add_call(raw_id, ToolCall(raw_id, name, "todo", "update_plan"))
+            call = self._add_call(raw_id, ToolCall(raw_id, name, "todo", "update_plan", cwd=cwd,
+                                                   key=identity(name, full_args)))
+            self.st.plans[call.id] = todos  # applied once a successful result arrives
         elif name == "apply_patch":
             patch = as_str(args.get("input")) or as_str(args.get("patch"))
-            self._add_call(raw_id, ToolCall(raw_id, name, "edit", "apply_patch", patch_files(patch),
-                                            key=identity(name, patch)))
+            self._add_call(raw_id, ToolCall(raw_id, name, "edit", "apply_patch", patch_files(patch), cwd=cwd,
+                                            key=identity(name, patch, cwd)))
         elif name in SHELL_TOOLS:
-            cwd = as_str(args.get("workdir")) or as_str(args.get("working_directory")) or self.s.last_cwd
             command = _command_of(args.get("command", args.get("cmd", "")))
             self.st.shell_ids.add(raw_id)
             self._add_call(raw_id, self._shell_call(raw_id, name, command, cwd, None))
         elif name in ("write_file", "write"):
             path = as_str(args.get("path")) or as_str(args.get("file_path"))
-            self._add_call(raw_id, ToolCall(raw_id, name, "edit", path, [path] if path else []))
+            self._add_call(raw_id, ToolCall(raw_id, name, "edit", path, [path] if path else [], cwd=cwd,
+                                            key=identity(name, full_args, cwd)))
         else:
-            self._add_call(raw_id, ToolCall(raw_id, name, "other", "",
-                                            key=identity(name, json.dumps(args, sort_keys=True, default=str)[:20000])))
+            self._add_call(raw_id, ToolCall(raw_id, name, "other", "", cwd=cwd, key=identity(name, full_args, cwd)))
 
     def _shell_call(self, raw_id: str, name: str, command: str, cwd: str, parsed: Any) -> ToolCall:
-        key = identity("shell", normalize_command(command), cwd)
+        key = identity("shell", command, cwd)  # exact command text: quoting matters
         reads: list[str] = []
         searches: list[str] = []
         edits: list[str] = []
+        inferred: list[str] = []
         parsed_list = [p for p in as_list(parsed) if isinstance(p, dict)]
         unknown: list[str] = []
         if parsed_list:
@@ -282,19 +382,23 @@ class _Parser:
             if found.patch:
                 return ToolCall(raw_id, name, "edit", "apply_patch (via shell)", patch_files(command), cwd=cwd, key=key)
             edits += found.edits
+            inferred += found.inferred
             reads += found.reads
         return ToolCall(raw_id, name, "shell", command, list(dict.fromkeys(edits)),
-                        reads=list(dict.fromkeys(reads)), searches=[q for q in searches if q], cwd=cwd, key=key)
+                        reads=list(dict.fromkeys(reads)), searches=[q for q in searches if q], cwd=cwd, key=key,
+                        inferred=[f for f in dict.fromkeys(inferred) if f not in edits])
 
     def _custom_call(self, payload: dict[str, Any]) -> None:
         name = as_str(payload.get("name")) or "custom_tool_call"
         raw_id = as_str(payload.get("call_id")) or as_str(payload.get("id"))
         raw = as_str(payload.get("input"))
+        cwd = self.s.last_cwd
         if name == "apply_patch":
-            self._add_call(raw_id, ToolCall(raw_id, name, "edit", "apply_patch", patch_files(raw), key=identity(name, raw)))
+            self._add_call(raw_id, ToolCall(raw_id, name, "edit", "apply_patch", patch_files(raw), cwd=cwd,
+                                            key=identity(name, raw, cwd)))
             return
         first = raw.strip().splitlines()[0] if raw.strip() else ""
-        call = self._add_call(raw_id, ToolCall(raw_id, name, "other", first, key=identity(name, raw)))
+        call = self._add_call(raw_id, ToolCall(raw_id, name, "other", first, cwd=cwd, key=identity(name, raw, cwd)))
         if name == "exec":
             # A code-mode wrapper: the CommandExecution items it spawns are the real records.
             self.st.open_exec.append(call.id)
@@ -311,7 +415,10 @@ class _Parser:
         res = _parse_output(payload.get("output"))
         if call is not None and call.name == "apply_patch" and res.exit_code is None and PATCH_FAIL_RE.match(res.output):
             res.is_error = True
-        self.s.add_result(cid, res)
+        merged = self.s.add_result(cid, res)
+        plan = self.st.plans.pop(cid, None)
+        if plan is not None and not merged.failed:
+            self.s.todos = plan
 
     # ----------------------------------------------------------------- events
 
@@ -320,12 +427,12 @@ class _Parser:
         ptype = payload.get("type")
         if ptype == "user_message":
             text = as_str(payload.get("message")).strip()
-            if is_real_prompt(text):
-                st.ev_user.append(text)
+            if text:
+                st.ev_user.add([(text, "")], MAX_PROMPT_CHARS)
         elif ptype == "agent_message":
             text = as_str(payload.get("message")).strip()
             if text:
-                st.ev_agent.append(text)
+                st.ev_agent.add([(text, "")], MAX_ASSISTANT_CHARS)
         elif ptype == "item_completed":
             self._item(as_dict(payload.get("item")))
         elif ptype in ("error", "stream_error", "turn_aborted"):
@@ -357,13 +464,11 @@ class _Parser:
         st = self.st
         itype = item.get("type")
         if itype == "UserMessage":
-            text = _blocks_text(item.get("content")).strip()
-            if is_real_prompt(text):
-                st.item_user.append(text)
+            st.item_user.add(self._blocks(item.get("content")), MAX_PROMPT_CHARS)
         elif itype == "AgentMessage":
             text = _blocks_text(item.get("content")).strip()
             if text:
-                st.item_agent.append(text)
+                st.item_agent.add([(text, "")], MAX_ASSISTANT_CHARS)
         elif itype == "CommandExecution":
             self._command_execution(item)
 
@@ -380,11 +485,7 @@ class _Parser:
         if raw_id and raw_id in st.shell_ids:  # completion of a legacy function-call shell tool
             self.s.add_result(self._resolve(raw_id), res)
             return
-        argv = item.get("command")
-        if isinstance(argv, list) and len(argv) == 3 and as_list(item.get("parsed_cmd")):
-            command = as_str(argv[2])  # [shell, "-lc", script]: show the script
-        else:
-            command = _command_of(argv)
+        command = _command_of(item.get("command"))
         cwd = as_str(item.get("cwd")) or self.s.last_cwd
         call = self._add_call(raw_id, self._shell_call(raw_id, "exec_command", command, cwd, item.get("parsed_cmd")))
         if st.open_exec:  # spawned by the innermost unfinished exec wrapper: hide the wrapper
@@ -417,5 +518,5 @@ class _Parser:
                                   source="structured")
 
 
-def parse_codex(path: Path) -> Session:
-    return _Parser(path).parse()
+def parse_codex(path: Path, deadline: Deadline | None = None) -> Session:
+    return _Parser(path, deadline).parse()

@@ -7,14 +7,18 @@ argument describing the finished turn). An existing foreign ``notify`` is never 
 
 Ownership is exact: only hook entries whose command is precisely the argv this module
 generates (``<python> -I -m handoff --hook --tool <tool>``, or the pre-0.2 form without
-``-I``) are treated as handoff's. Unrelated commands, groups and comments are left alone.
+``-I``, where ``<python>`` has an interpreter basename like ``python3.12``) are treated as
+handoff's. Unrelated commands, groups and comments are left alone. A recognized legacy
+hook that cannot be upgraded safely is an error, never silently kept.
 
 Config files that are symlinks are edited in place at their resolved target (so dotfile
-managers keep working); the write is atomic and aborts if the file changed meanwhile.
+managers keep working). Writes are atomic, serialized between handoff processes with an
+advisory lock, and re-validated immediately before the rename; new files are ``0600``.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import json
 import os
@@ -25,9 +29,14 @@ import sys
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 from handoff.discovery import claude_home, codex_home
+
+try:  # POSIX advisory locking for cooperating writers
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
 
 try:  # Python 3.11+
     import tomllib
@@ -43,6 +52,9 @@ CODEX_MARK = "# managed-by: handoff"
 HOOK_ARGS = ["-I", "-m", "handoff", "--hook", "--tool"]
 LEGACY_HOOK_ARGS = ["-m", "handoff", "--hook", "--tool"]
 CODEX_LINE_RE = re.compile(r"^notify = (\[.*\])  " + re.escape(CODEX_MARK) + r"\r?\n?$")
+# Exact interpreter basenames: python, python3, python3.12, python3.12.exe (not python-wrapper).
+PYTHON_EXE_RE = re.compile(r"python(?:\d+(?:\.\d+)*)?(?:\.exe)?", re.IGNORECASE)
+NEW_FILE_MODE = 0o600  # config files we create may later hold credentials
 
 
 class HookError(Exception):
@@ -58,8 +70,7 @@ def hook_argv(tool: str) -> list[str]:
 def is_our_argv(argv: Any, tool: str) -> bool:
     if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv) or len(argv) < 2:
         return False
-    exe = os.path.basename(argv[0]).lower()
-    if not exe.startswith("python"):
+    if not PYTHON_EXE_RE.fullmatch(os.path.basename(argv[0])):
         return False
     return argv[1:] in (HOOK_ARGS + [tool], LEGACY_HOOK_ARGS + [tool])
 
@@ -113,24 +124,64 @@ def _load(path: Path) -> _Loaded:
         raise HookError(f"cannot read {path}: {exc}") from exc
 
 
+@contextlib.contextmanager
+def _dir_lock(directory: Path) -> Iterator[None]:
+    """Exclusive advisory lock (flock on the directory) serializing cooperating writers."""
+    if fcntl is None:  # pragma: no cover - Windows
+        yield
+        return
+    try:
+        fd = os.open(directory, os.O_RDONLY)
+    except OSError:
+        yield  # cannot open the directory for locking; the revalidation below still applies
+        return
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+        except OSError:
+            pass  # filesystem without flock support
+        yield
+    finally:
+        os.close(fd)  # releases the lock
+
+
+def _snapshot(path: Path) -> tuple[os.stat_result | None, str | None]:
+    try:
+        st = path.stat()
+        return st, path.read_bytes().decode("utf-8", "replace")
+    except FileNotFoundError:
+        return None, None
+
+
+def _same(a: os.stat_result | None, b: os.stat_result | None) -> bool:
+    if a is None or b is None:
+        return a is b
+    return (a.st_ino, a.st_size, a.st_mtime_ns) == (b.st_ino, b.st_size, b.st_mtime_ns)
+
+
 def _atomic_write(loaded: _Loaded, text: str) -> None:
     path = loaded.path
+    changed = HookError(f"{path} changed while it was being edited; nothing written, try again")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        current = path.read_bytes().decode("utf-8", "replace") if path.exists() else None
-        if current != loaded.text:
-            raise HookError(f"{path} changed while it was being edited; nothing written, try again")
-        fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
-                fh.write(text)
-                fh.flush()
-                os.fsync(fh.fileno())
-            os.chmod(tmp, (path.stat().st_mode & 0o777) if path.exists() else 0o644)
-            os.replace(tmp, path)
-        except BaseException:
-            Path(tmp).unlink(missing_ok=True)
-            raise
+        with _dir_lock(path.parent):
+            before, current = _snapshot(path)
+            if current != loaded.text:
+                raise changed
+            fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+                    fh.write(text)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+                os.chmod(tmp, (before.st_mode & 0o777) if before is not None else NEW_FILE_MODE)
+                after, current = _snapshot(path)  # revalidate immediately before the swap
+                if not _same(before, after) or current != loaded.text:
+                    raise changed
+                os.replace(tmp, path)
+            except BaseException:
+                Path(tmp).unlink(missing_ok=True)
+                raise
     except OSError as exc:
         raise HookError(f"cannot write {path}: {exc}") from exc
 
@@ -149,7 +200,7 @@ def _parse_settings(path: Path, loaded: _Loaded) -> dict[str, Any]:
         return {}
     try:
         data = json.loads(loaded.text)
-    except (json.JSONDecodeError, RecursionError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise HookError(f"{path} is not valid JSON ({exc}); refusing to modify it") from exc
     if not isinstance(data, dict):
         raise HookError(f"{path} does not contain a JSON object; refusing to modify it")
@@ -287,15 +338,18 @@ _DATE = re.compile(r"\d{4}-\d{2}-\d{2}$")
 
 
 class _Scanner:
-    """Conservative TOML lexer: finds top-level keys before the first table header.
+    """Conservative TOML lexer for the whole document.
 
-    It understands quoted/dotted keys, basic/literal/multiline strings, nested arrays,
-    inline tables and comments, and raises TomlAmbiguous on anything else.
+    Collects top-level keys (those before the first table header) and every table header
+    (``[a.b]`` / ``[[a.b]]``). It understands quoted/dotted keys, basic/literal/multiline
+    strings, nested arrays, inline tables and comments, and raises TomlAmbiguous on
+    anything else.
     """
 
     def __init__(self, text: str) -> None:
         self.t = text[1:] if text.startswith("﻿") else text
         self.i = 0
+        self.tables: list[tuple[str, ...]] = []
 
     def peek(self, k: int = 1) -> str:
         return self.t[self.i:self.i + k]
@@ -319,12 +373,16 @@ class _Scanner:
 
     def scan(self) -> tuple[list[TopLevelKey], int | None]:
         keys: list[TopLevelKey] = []
+        first_table: int | None = None
         while True:
             self.ws(newlines=True)
             if self.i >= len(self.t):
-                return keys, None
+                return keys, first_table
             if self.t[self.i] == "[":
-                return keys, self.line(self.i)
+                if first_table is None:
+                    first_table = self.line(self.i)
+                self.tables.append(self.header())
+                continue
             start = self.i
             key = self.key()
             self.ws()
@@ -336,7 +394,22 @@ class _Scanner:
             self.ws()
             if self.i < len(self.t) and self.peek() not in ("\n", "\r"):
                 raise TomlAmbiguous(f"trailing content on line {self.line(self.i) + 1}")
-            keys.append(TopLevelKey(key, self.line(start), self.line(self.i)))
+            if first_table is None:
+                keys.append(TopLevelKey(key, self.line(start), self.line(self.i)))
+
+    def header(self) -> tuple[str, ...]:
+        array = self.peek(2) == "[["
+        close = "]]" if array else "]"
+        self.i += len(close)
+        key = self.key()
+        self.ws()
+        if self.peek(len(close)) != close:
+            raise TomlAmbiguous(f"malformed table header on line {self.line(self.i) + 1}")
+        self.i += len(close)
+        self.ws()
+        if self.i < len(self.t) and self.peek() not in ("\n", "\r"):
+            raise TomlAmbiguous(f"trailing content after table header on line {self.line(self.i) + 1}")
+        return key
 
     def key(self) -> tuple[str, ...]:
         parts = []
@@ -464,6 +537,13 @@ def scan_toml_top_level(text: str) -> tuple[list[TopLevelKey], int | None]:
     return _Scanner(text).scan()
 
 
+def scan_toml(text: str) -> tuple[list[TopLevelKey], list[tuple[str, ...]]]:
+    """(top-level keys, all table headers) for the whole document."""
+    sc = _Scanner(text)
+    keys, _ = sc.scan()
+    return keys, sc.tables
+
+
 def _toml_loads(path: Path, text: str) -> dict[str, Any] | None:
     """Full parse when tomllib exists (None on 3.10); HookError if the file is invalid."""
     if tomllib is None:
@@ -479,17 +559,25 @@ def _top_level_notify(path: Path, text: str, data: dict[str, Any] | None) -> tup
     if data is not None:
         return ("notify" in data, data.get("notify"))
     try:
-        keys, _ = scan_toml_top_level(text)
+        keys, tables = scan_toml(text)
     except TomlAmbiguous as exc:
         raise HookError(f"{path}: cannot safely analyse this TOML ({exc}); refusing to modify it. "
                         "Add the notify line from the README by hand.") from exc
+    if any(t[0] == "notify" for t in tables):  # [notify] / [notify.x] / [[notify]] tables
+        return True, None
     for k in keys:
         if k.key[0] == "notify":
             if k.key != ("notify",):
                 return True, None
             lines = text.lstrip("\ufeff").splitlines(keepends=True)
             m = CODEX_LINE_RE.match(lines[k.start_line]) if k.start_line == k.end_line else None
-            return True, json.loads(m.group(1)) if m else None
+            if not m:
+                return True, None
+            try:
+                return True, json.loads(m.group(1))
+            except (ValueError, RecursionError) as exc:
+                raise HookError(f"{path}: cannot parse the notify value on line {k.start_line + 1}; "
+                                "refusing to modify it") from exc
     return False, None
 
 
@@ -509,10 +597,12 @@ def _verify_codex(path: Path, old: str, new: str, want_notify: list[str] | None)
             raise HookError(f"{path}: edit would change more than the notify key; nothing written")
         return
     try:
-        keys, _ = scan_toml_top_level(new)
+        keys, tables = scan_toml(new)
     except TomlAmbiguous as exc:
         raise HookError(f"{path}: edit could not be verified ({exc}); nothing written") from exc
     notify = [k for k in keys if k.key[0] == "notify"]
+    if any(t[0] == "notify" for t in tables):
+        raise HookError(f"{path}: edit would conflict with a [notify] table; nothing written")
     if (want_notify is None and notify) or (want_notify is not None and len(notify) != 1):
         raise HookError(f"{path}: edit could not be verified; nothing written")
 
@@ -530,8 +620,11 @@ def install_codex(path: Path) -> bool:
             if not _is_legacy(value):
                 return False
             new = _replace_managed_line(path, text, line)
-            if new is None:
-                return False
+            if new is None:  # never leave the unsafe non-isolated legacy hook silently active
+                raise HookError(
+                    f"{path}: found a legacy handoff notify (without -I) that cannot be upgraded "
+                    f"safely; replace it by hand with: {line}"
+                )
             _verify_codex(path, text, new, hook_argv("codex"))
             _atomic_write(loaded, new)
             return True
@@ -556,7 +649,7 @@ def _managed_candidates(text: str) -> list[int]:
             continue
         try:
             argv = json.loads(m.group(1))
-        except json.JSONDecodeError:
+        except (ValueError, RecursionError):
             continue
         if is_our_argv(argv, "codex"):
             out.append(i)
@@ -576,8 +669,10 @@ def _without_line(text: str, idx: int, replacement: str | None = None) -> str:
 
 def _top_level_line_ok(text: str, idx: int) -> bool:
     try:
-        keys, _ = scan_toml_top_level(text)
+        keys, tables = scan_toml(text)
     except TomlAmbiguous:
+        return False
+    if any(t[0] == "notify" for t in tables):
         return False
     return any(k.key == ("notify",) and k.start_line == k.end_line == idx for k in keys)
 

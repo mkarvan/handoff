@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
 import re
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterator, Literal
+from typing import IO, Any, Iterator, Literal
 
 ToolName = Literal["claude", "codex"]
 # shell: a command run in a shell; edit: a file-editing tool; read: a file read;
@@ -24,6 +26,9 @@ MAX_PROMPT_CHARS = 8000
 MAX_PROMPTS = 200
 MAX_LIMIT_EVIDENCE = 20
 MAX_SUMMARY_CHARS = 2000
+MAX_SUCCESS_OUTPUT_CHARS = 500  # successful output is only kept as a short excerpt
+MAX_LINE_BYTES = 32 * 1024 * 1024  # longer JSONL lines are skipped without being buffered
+DEADLINE_CHECK_EVERY = 256  # lines between deadline checks while reading a log
 
 # Assistant text only counts when the *whole* message looks like a limit banner, so a long
 # reply that quotes or discusses "usage limit reached" is not evidence.
@@ -39,6 +44,40 @@ BROAD_LIMIT_RE = re.compile(
     r"rate[ _-]?limit|usage[ _-]?limit|quota|\b429\b|too many requests|hit your limit",
     re.IGNORECASE,
 )
+
+
+# ------------------------------------------------------------------ deadline
+
+
+class DeadlineExceeded(Exception):
+    """The overall time budget (hook mode) ran out."""
+
+
+class Deadline:
+    """Overall time budget shared by discovery, parsing and git subprocesses."""
+
+    def __init__(self, seconds: float | None) -> None:
+        self.end = None if seconds is None else time.monotonic() + seconds
+
+    def remaining(self, cap: float) -> float:
+        if self.end is None:
+            return cap
+        return max(0.0, min(cap, self.end - time.monotonic()))
+
+    def timeout(self, cap: float = 15.0) -> float:
+        return self.remaining(cap)
+
+    def expired(self) -> bool:
+        return self.end is not None and time.monotonic() >= self.end
+
+    def check(self) -> None:
+        if self.expired():
+            raise DeadlineExceeded("time budget exhausted")
+
+
+def check_deadline(deadline: Deadline | None) -> None:
+    if deadline is not None:
+        deadline.check()
 
 
 # ------------------------------------------------------------- safe accessors
@@ -66,26 +105,43 @@ def as_int(value: Any) -> int | None:
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, float) and value.is_integer():
-        return int(value)
-    if isinstance(value, str) and re.fullmatch(r"\s*-?\d{1,18}\s*", value):
-        return int(value)
+    try:
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        if isinstance(value, str) and re.fullmatch(r"\s*-?\d{1,18}\s*", value):
+            return int(value)
+    except (OverflowError, ValueError):
+        pass
     return None
 
 
 def as_float(value: Any) -> float | None:
     if isinstance(value, bool):
         return None
-    if isinstance(value, (int, float)):
+    if not isinstance(value, (int, float, str)):
+        return None
+    try:
         f = float(value)
-    elif isinstance(value, str):
-        try:
-            f = float(value)
-        except ValueError:
-            return None
-    else:
+    except (OverflowError, ValueError):
         return None
     return f if math.isfinite(f) else None
+
+
+def safe_path(path: str) -> Path:
+    """``Path(path).expanduser()`` that tolerates unknown ``~user`` prefixes."""
+    p = Path(path)
+    try:
+        return p.expanduser()
+    except RuntimeError:
+        return p
+
+
+def safe_json(raw: str | bytes) -> Any:
+    """json.loads that returns None instead of raising (malformed, too deep, huge ints)."""
+    try:
+        return json.loads(raw)
+    except (ValueError, RecursionError):  # JSONDecodeError is a ValueError
+        return None
 
 
 def bounded_tail(text: str, limit: int = MAX_OUTPUT_CHARS) -> str:
@@ -102,10 +158,6 @@ def identity(*parts: Any) -> str:
     return hashlib.sha256(raw.encode("utf-8", "surrogatepass")).hexdigest()[:24]
 
 
-def normalize_command(command: str) -> str:
-    return "\n".join(" ".join(ln.split()) for ln in command.strip().splitlines() if ln.strip())
-
-
 # ------------------------------------------------------------------- records
 
 
@@ -119,11 +171,12 @@ class ToolCall:
     reads: list[str] = field(default_factory=list)  # files this call reads
     searches: list[str] = field(default_factory=list)  # glob/grep patterns (not files)
     cwd: str = ""  # working directory recorded for this call, if any
-    key: str = ""  # full normalized identity used for failure dedup
+    key: str = ""  # identity of the exact, unclipped invocation used for failure dedup
+    inferred: list[str] = field(default_factory=list)  # files a shell command *may* write (conditional)
 
     def __post_init__(self) -> None:
         if not self.key:  # computed from the full summary, before display clipping
-            self.key = identity(self.name, self.kind, normalize_command(self.summary), self.cwd, self.files)
+            self.key = identity(self.name, self.kind, self.summary, self.cwd, self.files)
         self.summary = bounded_head(self.summary, MAX_SUMMARY_CHARS)
 
 
@@ -194,13 +247,16 @@ class Session:
     last_cwd: str = ""  # most recent working directory seen in the log
     git_branch: str = ""
     version: str = ""
-    user_prompts: list[str] = field(default_factory=list)
+    recorded_ids: list[str] = field(default_factory=list)  # session ids written inside the log
+    records: int = 0  # entries recognized as this tool's transcript records
+    user_prompts: list[str] = field(default_factory=list)  # first prompt + most recent ones
     prompt_count: int = 0
     assistant_texts: list[str] = field(default_factory=list)  # most recent only
     assistant_count: int = 0
     calls: list[ToolCall] = field(default_factory=list)
     results: dict[str, ToolResult] = field(default_factory=dict)
     todos: list[Todo] = field(default_factory=list)
+    unconfirmed_todos: list[Todo] = field(default_factory=list)  # plan updates with no result
     limit_evidence: list[str] = field(default_factory=list)
     limit_confirmed: bool = False  # structured/error evidence, not just assistant text
     malformed_lines: int = 0
@@ -212,12 +268,18 @@ class Session:
             self.cwd = self.cwd or cwd
             self.last_cwd = cwd
 
+    def record_id(self, sid: Any) -> None:
+        sid = as_str(sid)
+        if sid and sid not in self.recorded_ids and len(self.recorded_ids) < 16:
+            self.recorded_ids.append(sid)
+        self.id = self.id or sid
+
     def add_prompt(self, text: str) -> None:
+        """Keep the first prompt (the goal) plus a rolling buffer of the most recent ones."""
         self.prompt_count += 1
-        if len(self.user_prompts) < MAX_PROMPTS:
-            self.user_prompts.append(bounded_head(text, MAX_PROMPT_CHARS))
-        else:  # keep the first prompts (goal) and the most recent one
-            self.user_prompts[-1] = bounded_head(text, MAX_PROMPT_CHARS)
+        self.user_prompts.append(bounded_head(text, MAX_PROMPT_CHARS))
+        if len(self.user_prompts) > MAX_PROMPTS:
+            del self.user_prompts[1]
 
     def add_assistant(self, text: str) -> None:
         self.assistant_count += 1
@@ -227,6 +289,10 @@ class Session:
 
     def add_result(self, cid: str, result: ToolResult) -> ToolResult:
         merged = merge_result(self.results.get(cid), result)
+        if not merged.failed and len(merged.output) > MAX_SUCCESS_OUTPUT_CHARS:
+            # successful output is never shown; keep a short excerpt (a copy: callers may
+            # still read the full result they passed in)
+            merged = dataclasses.replace(merged, output=bounded_tail(merged.output, MAX_SUCCESS_OUTPUT_CHARS))
         self.results[cid] = merged
         return merged
 
@@ -254,15 +320,40 @@ class Session:
             del self.limit_evidence[:-MAX_LIMIT_EVIDENCE]
 
 
-def iter_jsonl(path: Path, session: Session | None = None) -> Iterator[dict[str, Any]]:
+def iter_lines(fh: IO[bytes], limit: int | None = None) -> Iterator[bytes | None]:
+    """Yield raw lines, reading at most *limit* bytes per line; oversized lines yield None."""
+    limit = MAX_LINE_BYTES if limit is None else limit
+    while True:
+        raw = fh.readline(limit + 1)
+        if not raw:
+            return
+        if len(raw) > limit and not raw.endswith(b"\n"):
+            while True:  # discard the rest of the line in bounded chunks
+                chunk = fh.readline(1 << 20)
+                if not chunk or chunk.endswith(b"\n"):
+                    break
+            yield None
+            continue
+        yield raw
+
+
+def iter_jsonl(
+    path: Path, session: Session | None = None, deadline: Deadline | None = None
+) -> Iterator[dict[str, Any]]:
     """Yield JSON objects from a JSONL file, skipping (and counting) malformed lines.
 
     Lines that are not valid UTF-8 are decoded with replacement characters and counted
-    in ``session.undecodable_lines``; lines that are not JSON objects are skipped and
-    counted in ``session.malformed_lines``.
+    in ``session.undecodable_lines``; lines that are not JSON objects (or exceed
+    ``MAX_LINE_BYTES``) are skipped and counted in ``session.malformed_lines``.
     """
     with path.open("rb") as fh:
-        for raw in fh:
+        for n, raw in enumerate(iter_lines(fh)):
+            if n % DEADLINE_CHECK_EVERY == 0:
+                check_deadline(deadline)
+            if raw is None:
+                if session is not None:
+                    session.malformed_lines += 1
+                continue
             raw = raw.strip()
             if not raw:
                 continue
@@ -272,10 +363,7 @@ def iter_jsonl(path: Path, session: Session | None = None) -> Iterator[dict[str,
                 line = raw.decode("utf-8", errors="replace")
                 if session is not None:
                     session.undecodable_lines += 1
-            try:
-                obj = json.loads(line)
-            except (json.JSONDecodeError, RecursionError):
-                obj = None
+            obj = safe_json(line)
             if isinstance(obj, dict):
                 yield obj
             elif session is not None:

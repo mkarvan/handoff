@@ -9,24 +9,15 @@ from __future__ import annotations
 
 import os
 import subprocess
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable, NamedTuple
 
+from handoff.models import Deadline
+
+__all__ = ["Deadline", "GitState", "capture", "find_root", "repo_root"]
+
 GIT_TIMEOUT = 15.0
-
-
-class Deadline:
-    """Overall time budget shared by several subprocess calls."""
-
-    def __init__(self, seconds: float | None) -> None:
-        self.end = None if seconds is None else time.monotonic() + seconds
-
-    def timeout(self, cap: float = GIT_TIMEOUT) -> float:
-        if self.end is None:
-            return cap
-        return max(0.0, min(cap, self.end - time.monotonic()))
 
 
 class GitResult(NamedTuple):
@@ -53,7 +44,7 @@ class GitState:
 
 
 def _git(cwd: Path, *args: str, deadline: Deadline | None = None) -> GitResult:
-    timeout = (deadline or Deadline(None)).timeout()
+    timeout = (deadline or Deadline(None)).remaining(GIT_TIMEOUT)
     if timeout <= 0:
         return GitResult(False, b"", f"git {args[0]} skipped: time budget exhausted")
     env = {**os.environ, "GIT_OPTIONAL_LOCKS": "0", "LC_ALL": "C", "GIT_TERMINAL_PROMPT": "0"}
@@ -80,7 +71,8 @@ def find_root(cwd: Path, deadline: Deadline | None = None) -> tuple[Path | None,
     """(root, None) inside a repo; (None, None) outside one; (None, error) if git failed."""
     res = _git(cwd, "rev-parse", "--show-toplevel", deadline=deadline)
     if res.ok:
-        out = os.fsdecode(res.out).strip()
+        # Only git's terminating newline is removed: a path may legitimately end in spaces.
+        out = os.fsdecode(res.out).removesuffix("\n")
         return (Path(out).resolve(), None) if out else (None, "git rev-parse returned no path")
     if "not a git repository" in res.error.lower():
         return None, None
@@ -130,10 +122,10 @@ def capture(
         return GitState(error=error, status=None if error else [])
     state = GitState(root=root)
     branch = _git(root, "rev-parse", "--abbrev-ref", "HEAD", deadline=deadline)
-    name = os.fsdecode(branch.out).strip() if branch.ok else ""
+    name = os.fsdecode(branch.out).rstrip("\r\n") if branch.ok else ""
     if name in ("", "HEAD"):  # unborn branch or detached HEAD
         sym = _git(root, "symbolic-ref", "--short", "HEAD", deadline=deadline)
-        name = (os.fsdecode(sym.out).strip() if sym.ok else "") or name
+        name = (os.fsdecode(sym.out).rstrip("\r\n") if sym.ok else "") or name
     state.branch = name
     spec = _pathspec(list(exclude))
     status = _git(root, "status", "--porcelain=v1", "-z", "-uall", *spec, deadline=deadline)

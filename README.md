@@ -10,10 +10,12 @@ read in one pass.
 - Reads Claude Code (`~/.claude/projects/**.jsonl`) and Codex (`~/.codex/sessions/**/rollout-*.jsonl`) logs.
 
 > **Sensitive content.** `HANDOFF.md` quotes your prompts, shell commands, failing
-> command output, local paths and the agent's messages verbatim. There is **no secret
-> redaction**: a command line with a token, or a test that prints credentials, ends up
-> in the file. The file is written with `0600` permissions; add `HANDOFF.md` to your
-> `.gitignore` (or global gitignore) and review it before sharing or committing.
+> command output, local paths and the agent's messages verbatim. Secret redaction is
+> **opt-in**: pass `--redact` to mask common credentials (see below). Without it, a command
+> line with a token, or a test that prints credentials, ends up in the file. Even with it,
+> redaction is pattern-based and best effort. The file is written with `0600` permissions;
+> add `HANDOFF.md` to your `.gitignore` (or global gitignore) and review it before sharing
+> or committing.
 
 ## Install
 
@@ -130,7 +132,7 @@ Read HANDOFF.md first — you are taking over a Claude Code session that stopped
 
 ```
 handoff [--tool auto|claude|codex] [--session ID|PATH] [--cwd DIR] [-o FILE]
-        [--stdout] [--no-git] [--list [--all]] [--hook]
+        [--stdout] [--no-git] [--list [--all]] [--hook] [--redact]
 handoff install-hook   [--target|--tool all|claude|codex] [--scope user|project]
                        [--claude-settings PATH] [--codex-config PATH]
                        [--events Stop,SessionEnd] [--allow-unknown-events]
@@ -152,6 +154,7 @@ report generation, `--tool` picks which agent's *logs* to read.)
 | `--no-git` | Skip `git status` / `git diff`. `git rev-parse --show-toplevel` still runs so sessions anywhere in the repo match. |
 | `--list` | List sessions for this repo (`--all`: every project) and exit. Does not collect git status/diffs. |
 | `--hook` | Hook mode (see below). |
+| `--redact` | Mask common secrets before rendering: Anthropic (`sk-ant-…`), OpenAI (`sk-…`, `sk-proj-…`), GitHub (`ghp_…`, `github_pat_…`), AWS access key ids and `aws_secret_access_key=…`, Slack, Google and GitLab tokens, JWTs, `Bearer …`/`Authorization:` values, private-key blocks, URL passwords, and `*api_key=` / `*token=` / `*secret=` / `*password=` assignments. Matches become `[REDACTED]`. Off by default. |
 
 Contradictory combinations are rejected: `--all` without `--list`; `--list` with
 `--session`, `--stdout`, `-o` or `--hook`; `--hook` with `--session`, `--stdout` or `--cwd`.
@@ -167,6 +170,10 @@ follow `CLAUDE_CONFIG_DIR` (default `~/.claude`) and `CODEX_HOME` (default `~/.c
 
 **Writing the file.** The report is written atomically (temp file in the same directory,
 then rename) with mode `0600`. handoff refuses to write through a symlinked `HANDOFF.md`.
+Transcript-derived text is always delimited: paths, commands, ids and versions go in code
+spans or fenced blocks; prose (TODOs, warnings) has Markdown metacharacters escaped; quoted
+prompts and messages have raw HTML and link syntax neutralized. Quoted text therefore cannot
+add headings, hide sections behind HTML comments, or inject links.
 
 **What goes in each section**
 
@@ -184,17 +191,22 @@ then rename) with mode `0600`. handoff refuses to write through a symlinked `HAN
   done; failed/rejected edits and edits without a recorded result are listed separately.
   Sources: Claude `Edit`/`Write`/`MultiEdit`/`NotebookEdit` and `Bash` results with
   `bashEditDiff`; Codex `apply_patch` (including heredocs in shell), `>`/`>>` redirects,
-  `tee` and `sed -i`. If git fails or times out, the section says *Unavailable* rather than
-  *Clean*.
+  `tee` and `sed -i`. Relative paths resolve against the working directory recorded for
+  each call. Shell parsing honours quotes and `#` comments (`echo '>' f` and `true # > f`
+  are not edits). Redirects that only run conditionally (after `||`, or inside
+  `if`/`case`/loops) are listed as *possible* edits and never as confirmed. If git fails
+  or times out, the section says *Unavailable* rather than *Clean*.
 - **Failing Tests & Commands**: tool results with a non-zero exit code or an error status
   (Codex `CommandExecution` items, legacy `exec_command_end`, `patch_apply_end`, Claude
   `is_error`). Deduplicated by the full command, working directory and arguments; a later
-  successful run of exactly the same call marks a failure as resolved. Up to 8 are shown;
+  successful run of exactly the same call (exact command text and complete arguments, not a
+  normalized or clipped form) marks a failure as resolved. Up to 8 are shown;
   the Next-Agent Prompt counts all unresolved ones. Tool uses you rejected are ignored.
-- **Open TODOs**: unfinished items from `TodoWrite`, `TaskCreate`/`TaskUpdate` (applied only
-  when the tool result confirms them, using the task ids from the results),
-  `ExitPlanMode` checklists, and Codex `update_plan`, plus `- [ ]`, `TODO:`, and
-  "Next steps:" bullets in recent assistant messages.
+- **Open TODOs**: unfinished items from `TodoWrite`, `TaskCreate`/`TaskUpdate` (using the
+  task ids from the results), `ExitPlanMode` checklists, and Codex `update_plan`, plus
+  `- [ ]`, `TODO:`, and "Next steps:" bullets in recent assistant messages. Plan and task
+  changes are applied only when a successful tool result confirms them; failed ones are
+  dropped, and a final plan update with no result is shown separately as *unconfirmed*.
 - **Usage / Rate Limit**: *Detected* for structured evidence — Claude API error messages
   (`isApiErrorMessage`, `error: "rate_limit"`), Codex `error` events, and Codex
   `token_count` rate limits (`used_percent` ≥ 100, `rate_limit_reached_type`,
@@ -211,24 +223,41 @@ handoff uninstall-hook                  # removes only what handoff added
 ```
 
 Both commands are idempotent. Only entries whose command is exactly the one handoff
-generates are considered handoff's; other hooks, groups, comments and settings are never
-touched. Invalid JSON/TOML, malformed hook structures, unreadable files and conflicting keys
-are reported and the file is left unchanged. Config files that are symlinks are edited at
-their target. Writes are atomic and abort if the file changed during the edit.
+generates (an interpreter named `python`, `python3`, `python3.12`, … followed by handoff's
+exact arguments) are considered handoff's; other hooks, groups, comments and settings are
+never touched. Invalid JSON/TOML, malformed hook structures, unreadable files and
+conflicting keys are reported and the file is left unchanged. Config files that are
+symlinks are edited at their target. Writes are atomic: concurrent handoff runs are
+serialized with an advisory lock (`flock` on POSIX), and the file is re-checked right
+before the rename so the edit aborts if anything else changed it. Newly created config
+files get mode `0600`; existing files keep their mode.
 
 The hook command runs the absolute path of the Python that ran `install-hook`, in
 isolated mode (`python -I -m handoff`), so it needs no `PATH` setup and a `handoff.py` or
 `handoff/` in the repository being worked on cannot shadow the installed package.
 `install-hook` checks that this works and refuses otherwise (e.g. if handoff is only
 reachable through `PYTHONPATH`). Hooks installed by older versions (without `-I`) are
-upgraded in place.
+upgraded in place. If such a legacy hook can't be upgraded safely (for example a hand-edited
+Codex `notify` line without the managed marker), `install-hook` fails with an error instead of
+leaving the old hook active.
 
 **Hook mode** (`--hook`) needs a JSON object (stdin, or a trailing argument for Codex
 `notify`) that identifies the session: a `transcript_path` to an existing `.jsonl` file,
 or an exact `session_id` / `thread-id`. Missing, malformed or unidentifiable payloads
 exit 0 **without writing anything** — hook mode never falls back to "newest session".
-It prints nothing, finishes within an overall 45 s budget (the Claude hook timeout is
-60 s), only writes inside the repository, never through a symlink, and never replaces a
+Before writing, hook mode also requires that:
+
+- the log contains at least one record it recognizes as that tool's transcript (an empty,
+  garbage or other-tool `.jsonl` is ignored);
+- the session id agrees: ids recorded inside the log win over the file name, so a file
+  named after one session but containing another is rejected, and the file name is only used
+  when the log records no id at all;
+- the session's recorded working directory is the payload `cwd` or inside the same repository;
+- git could determine the repository root (on a git error nothing is written).
+
+It prints nothing, finishes within an overall 45 s budget that covers discovery, parsing,
+git and rendering (the Claude hook timeout is 60 s; on expiry the existing file is left
+untouched), only writes inside the repository, never through a symlink, and never replaces a
 `HANDOFF.md` that it did not generate (it checks the first-line marker).
 
 **Claude Code** gets standard command hooks for `Stop` (refreshes the file after every
@@ -258,12 +287,13 @@ notify = ["/path/python", "-I", "-m", "handoff", "--hook", "--tool", "codex"]  #
 ```
 
 Edits are checked with `tomllib` on Python 3.11+ (the result must differ from the
-original only in `notify`). On Python 3.10 a conservative TOML scanner is used. It
-understands quoted and dotted keys, multiline strings, nested arrays and inline tables,
-and refuses to edit anything it can't fully analyse.
+original only in `notify`). On Python 3.10 a conservative TOML scanner is used. It reads
+the whole document, including every table header, understands quoted and dotted keys,
+multiline strings, nested arrays and inline tables, and refuses to edit anything it can't
+fully analyse.
 
-`notify` is a single program. If you already have one (including `"notify" = …` or
-`notify.x = …` forms), handoff will **not** replace it. Either call
+`notify` is a single program. If you already have one (including `"notify" = …`,
+`notify.x = …`, or `[notify]` / `[notify.x]` tables), handoff will **not** replace it. Either call
 `handoff --hook --tool codex "$1"` from your existing notify script, or use a shell
 wrapper, which also covers turns that end on a usage-limit error:
 
@@ -283,16 +313,21 @@ setup is not covered by handoff's tests.
 ## Limitations
 
 - Heuristics only: summaries are the agent's own latest message, not a real summary.
-- No secret redaction (see the note at the top).
+- Secret redaction is opt-in (`--redact`) and pattern-based; unusual secret formats are not
+  caught.
 - Log formats are internal and change between releases. Parsing targets Claude Code 2.1.x
   and Codex rollouts from the legacy event format up to 0.170 (`item_completed` items).
   Unknown or malformed lines are skipped instead of failing. Stored tool output is bounded
-  (the last 4,000 characters per call), so very large logs don't blow up memory.
+  (the last 4,000 characters per failed call, a short excerpt for successful ones), prompts
+  and assistant messages are kept as a bounded rolling window (the first prompt plus the most
+  recent ones), and JSONL lines over 32 MiB are skipped without being buffered, so very large
+  logs don't blow up memory.
 - Codex `notify` doesn't fire when a turn aborts (e.g. on a usage-limit error), so the file
   may be one turn old; use the wrapper above to refresh on exit.
 - Claude `Stop` hooks don't fire when a turn ends on an API error. `SessionEnd` (on quit)
   covers that case.
 - Shell-based file detection is conservative: Claude `bashEditDiff` metadata; Codex
   `parsed_cmd` reads/searches; `apply_patch` heredocs, `>`/`>>` redirects, `tee` and
-  `sed -i`. Other ways a script can modify files are not detected.
+  `sed -i`. Redirect targets containing `$VAR` or command substitutions are ignored. Other
+  ways a script can modify files are not detected.
 - Sub-agent (sidechain) transcripts are ignored.

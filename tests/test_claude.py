@@ -89,11 +89,12 @@ def test_resumed_session_update_for_unknown_task(tmp_path: Path) -> None:
     assert [(t.text, t.status) for t in s.todos] == [("Carry on", "in_progress")]
 
 
-def test_unanswered_todowrite_still_applies(tmp_path: Path) -> None:
+def test_unanswered_todowrite_is_kept_as_unconfirmed(tmp_path: Path) -> None:
     cwd = "/w"
     s = parse_claude(write_jsonl(tmp_path / "s.jsonl", [
         c_assistant(cwd, tool_use("t", "TodoWrite", todos=[{"content": "x", "status": "pending"}]))]))
-    assert [(t.text, t.status) for t in s.todos] == [("x", "pending")]
+    assert s.todos == []
+    assert [(t.text, t.status) for t in s.unconfirmed_todos] == [("x", "pending")]
 
 
 def test_malformed_lines_and_sidechains_skipped(tmp_path: Path) -> None:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import os
 import re
 import sys
@@ -15,7 +14,9 @@ from handoff import __version__
 from handoff.discovery import (
     AmbiguousSession,
     SessionRef,
+    detect_tool,
     discover,
+    file_id,
     find_by_id,
     find_session,
     matches,
@@ -34,7 +35,7 @@ from handoff.hooks import (
     uninstall_claude,
     uninstall_codex,
 )
-from handoff.models import ToolName, as_str
+from handoff.models import DeadlineExceeded, Session, ToolName, as_str, safe_json, safe_path
 from handoff.report import MARKER, render
 
 HOOK_COMMANDS = {
@@ -71,6 +72,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--all", action="store_true", help="with --list: show sessions from every project")
     p.add_argument("--hook", action="store_true",
                    help="hook mode: read hook JSON (stdin or trailing arg), never fail, exit 0 on miss")
+    p.add_argument("--redact", action="store_true",
+                   help="mask common secrets (API keys, tokens, Bearer/AWS/GitHub/OpenAI/Anthropic credentials)")
     p.add_argument("payload", nargs="?", help=argparse.SUPPRESS)  # Codex notify appends JSON here
     p.add_argument("--version", action="version", version=f"handoff {__version__}")
     return p
@@ -120,10 +123,7 @@ def _read_hook_payload(arg: str | None) -> dict[str, Any] | None:
             return None
     if not raw or not raw.strip():
         return None
-    try:
-        data = json.loads(raw)
-    except (json.JSONDecodeError, RecursionError):
-        return None
+    data = safe_json(raw)
     return data if isinstance(data, dict) else None
 
 
@@ -137,7 +137,7 @@ def _print_list(refs: list[SessionRef]) -> None:
 
 def _output_target(output: str, root: Path, *, hook: bool) -> tuple[Path, str | None]:
     """(path, repo-relative name or None). In hook mode the file must stay inside *root*."""
-    out = Path(output).expanduser()
+    out = safe_path(output)
     if not out.is_absolute():
         out = root / out
     out = Path(os.path.normpath(out))
@@ -186,8 +186,10 @@ def _generated_by_us(out: Path) -> bool:
 def run(args: argparse.Namespace) -> int:
     if args.hook:
         return run_hook(args)
-    cwd = (args.cwd or Path.cwd()).expanduser().resolve()
-    root, _ = find_root(cwd)  # needed for session matching even with --no-git
+    cwd = safe_path(str(args.cwd or Path.cwd())).resolve()
+    root, root_error = find_root(cwd)  # needed for session matching even with --no-git
+    if root_error:
+        print(f"handoff: warning: git repository detection failed ({root_error}); using {cwd}", file=sys.stderr)
 
     if args.list:  # no git status/diff collection needed
         refs = discover(args.tool)
@@ -197,8 +199,8 @@ def run(args: argparse.Namespace) -> int:
     path: Path | None = None
     tool: ToolName | None = None if args.tool == "auto" else args.tool
     explicit = bool(args.session)
-    if args.session and Path(args.session).expanduser().is_file():
-        path = Path(args.session).expanduser()
+    if args.session and safe_path(args.session).is_file():
+        path = safe_path(args.session)
     else:
         try:
             if args.session:
@@ -231,8 +233,8 @@ def run(args: argparse.Namespace) -> int:
         return 1
     rel = rel or (Path(args.output).name if args.stdout else None)
     git: GitState | None = None if args.no_git else capture(cwd, exclude=[rel] if rel else [])
-    prompt_name = rel or (out.name if out else DEFAULT_OUTPUT)
-    text = render(session, git, output_name=prompt_name, notes=notes)
+    prompt_name = rel or (str(out) if out else DEFAULT_OUTPUT)  # outside the repo: keep the directory
+    text = render(session, git, output_name=prompt_name, notes=notes, redact=args.redact)
     if out is None:
         sys.stdout.write(text)
         return 0
@@ -245,12 +247,36 @@ def run(args: argparse.Namespace) -> int:
     return 0
 
 
+def identity_ok(session: Session, tool: ToolName, path: Path, sid: str) -> bool:
+    """True if *path* is a real transcript of *tool* whose identity agrees with *sid*.
+
+    The log must contain at least one recognizable record. Session ids recorded inside the
+    log win over the file name: a file name that names a different session, or a payload id
+    the log never recorded, is a conflict. The file name is only used when the log records
+    no id at all.
+    """
+    if session.records == 0:
+        return False
+    fid = file_id(path, tool)
+    if session.recorded_ids:
+        if fid and fid not in session.recorded_ids:
+            return False
+        return not sid or sid in session.recorded_ids
+    return not sid or sid == (fid or path.stem)
+
+
 def run_hook(args: argparse.Namespace) -> int:
     """Hook mode: silent; exits 0 without writing unless the payload identifies a session."""
     payload = _read_hook_payload(args.payload)
     if payload is None:
         return 0
-    deadline = Deadline(HOOK_DEADLINE)
+    try:
+        return _run_hook(args, payload, Deadline(HOOK_DEADLINE))
+    except DeadlineExceeded:
+        return 0  # budget exhausted: leave the existing file untouched
+
+
+def _run_hook(args: argparse.Namespace, payload: dict[str, Any], deadline: Deadline) -> int:
     transcript = as_str(payload.get("transcript_path"))
     sid = as_str(payload.get("session_id")) or as_str(payload.get("thread-id")) or as_str(payload.get("thread_id"))
     if not transcript and not sid:
@@ -258,25 +284,32 @@ def run_hook(args: argparse.Namespace) -> int:
     tool: ToolName | None = None if args.tool == "auto" else args.tool
     path: Path | None = None
     if transcript:
-        p = Path(transcript).expanduser()
+        p = safe_path(transcript)
         if p.suffix == ".jsonl" and p.is_file():
             path = p
     if path is None and sid:
-        hits = find_by_id(sid, args.tool) or [r for r in [select_by_id(discover(args.tool), sid, exact=True)] if r]
+        hits = find_by_id(sid, args.tool, deadline) or [
+            r for r in [select_by_id(discover(args.tool, deadline), sid, exact=True)] if r
+        ]
         if hits:
             path, tool = hits[0].path, hits[0].tool
     if path is None:
         return 0
-    session = parse_session(path, tool)
-    if sid and transcript and path == Path(transcript).expanduser() and sid not in (session.id, path.stem):
-        return 0  # payload identity disagrees with the transcript
+    tool = tool or detect_tool(path)
+    session = parse_session(path, tool, deadline)
+    if not identity_ok(session, tool, path, sid):
+        return 0  # empty/foreign log, or its identity disagrees with the payload
 
     pcwd = as_str(payload.get("cwd"))
-    cwd = Path(pcwd).expanduser() if pcwd else Path.cwd()
+    cwd = safe_path(pcwd) if pcwd else Path.cwd()
     if not cwd.is_absolute() or not cwd.is_dir():
         return 0
     cwd = cwd.resolve()
-    root, _ = find_root(cwd, deadline)
+    root, root_error = find_root(cwd, deadline)
+    if root_error:
+        return 0  # never guess the destination when git could not tell us the repo root
+    if not matches(session.cwd, cwd, root):
+        return 0  # the session belongs to another project
     base = root or cwd
     try:
         out, rel = _output_target(args.output, base, hook=True)
@@ -285,7 +318,10 @@ def run_hook(args: argparse.Namespace) -> int:
     if not _generated_by_us(out):
         return 0  # never clobber a hand-written HANDOFF.md from a hook
     git = None if args.no_git else capture(cwd, exclude=[rel] if rel else [], deadline=deadline)
-    text = render(session, git, output_name=rel or out.name)
+    if git is not None and git.root != root:
+        return 0  # repository detection changed or failed mid-run
+    text = render(session, git, output_name=rel or out.name, redact=args.redact)
+    deadline.check()
     write_report(out, text)
     return 0
 

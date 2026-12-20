@@ -7,7 +7,6 @@ elsewhere is still attributed to its original project.
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from dataclasses import dataclass
@@ -15,8 +14,18 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from handoff.claude import parse_claude
-from handoff.codex import parse_codex
-from handoff.models import Session, ToolName, as_dict, as_str
+from handoff.codex import filename_id, parse_codex
+from handoff.models import (
+    Deadline,
+    Session,
+    ToolName,
+    as_dict,
+    as_str,
+    check_deadline,
+    iter_lines,
+    safe_json,
+    safe_path,
+)
 
 HEAD_LINES = 40  # enough to find cwd/session id without reading whole logs
 HEAD_BYTES = 4 * 1024 * 1024  # cap on bytes read while sniffing a log head
@@ -54,14 +63,14 @@ def codex_home() -> Path:
 def _head_objects(path: Path):
     read = 0
     with path.open("rb") as fh:
-        for i, raw in enumerate(fh):
-            read += len(raw)
+        for i, raw in enumerate(iter_lines(fh, HEAD_BYTES)):
             if i >= HEAD_LINES or read > HEAD_BYTES:
                 return
-            try:
-                obj = json.loads(raw.decode("utf-8", errors="replace"))
-            except (json.JSONDecodeError, RecursionError):
+            if raw is None:  # oversized line: skipped without buffering it
+                read += HEAD_BYTES
                 continue
+            read += len(raw)
+            obj = safe_json(raw.decode("utf-8", errors="replace"))
             if isinstance(obj, dict):
                 yield obj
 
@@ -79,9 +88,14 @@ def detect_tool(path: Path) -> ToolName:
     return "codex" if path.name.startswith("rollout-") else "claude"
 
 
-def parse_session(path: Path, tool: ToolName | None = None) -> Session:
+def parse_session(path: Path, tool: ToolName | None = None, deadline: Deadline | None = None) -> Session:
     tool = tool or detect_tool(path)
-    return parse_claude(path) if tool == "claude" else parse_codex(path)
+    return parse_claude(path, deadline) if tool == "claude" else parse_codex(path, deadline)
+
+
+def file_id(path: Path, tool: ToolName) -> str:
+    """The session id implied by a log's file name ("" if it implies none)."""
+    return path.stem if tool == "claude" else filename_id(path)
 
 
 def _head(path: Path, tool: ToolName) -> tuple[str, str]:
@@ -106,15 +120,13 @@ def _head(path: Path, tool: ToolName) -> tuple[str, str]:
                     cwd = cwd or as_str(p.get("cwd"))
     except OSError:
         pass
-    if not sid and tool == "codex":
-        m = re.search(r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})", path.stem)
-        sid = m.group(1) if m else ""
-    return sid or path.stem, cwd
+    return sid or file_id(path, tool) or path.stem, cwd
 
 
-def _refs(found: list[tuple[ToolName, Path]]) -> list[SessionRef]:
+def _refs(found: list[tuple[ToolName, Path]], deadline: Deadline | None = None) -> list[SessionRef]:
     refs = []
     for t, p in found:
+        check_deadline(deadline)
         try:
             if not p.is_file():
                 continue
@@ -126,35 +138,36 @@ def _refs(found: list[tuple[ToolName, Path]]) -> list[SessionRef]:
     return sorted(refs, key=lambda r: r.mtime, reverse=True)
 
 
-def discover(tool: str = "auto") -> list[SessionRef]:
-    """All sessions on disk, newest first."""
+def _glob(tool: str, claude_pat: str, codex_pat: str, deadline: Deadline | None) -> list[tuple[ToolName, Path]]:
     found: list[tuple[ToolName, Path]] = []
     if tool in ("auto", "claude"):
-        found += [
-            ("claude", p)
-            for p in (claude_home() / "projects").glob("*/*.jsonl")
-            if not p.name.startswith("agent-")
-        ]
+        for p in (claude_home() / "projects").glob(claude_pat):
+            check_deadline(deadline)
+            if not p.name.startswith("agent-"):
+                found.append(("claude", p))
     if tool in ("auto", "codex"):
-        found += [("codex", p) for p in (codex_home() / "sessions").rglob("rollout-*.jsonl")]
-    return _refs(found)
+        for p in (codex_home() / "sessions").rglob(codex_pat):
+            check_deadline(deadline)
+            found.append(("codex", p))
+    return found
 
 
-def find_by_id(session_id: str, tool: str = "auto") -> list[SessionRef]:
+def discover(tool: str = "auto", deadline: Deadline | None = None) -> list[SessionRef]:
+    """All sessions on disk, newest first."""
+    return _refs(_glob(tool, "*/*.jsonl", "rollout-*.jsonl", deadline), deadline)
+
+
+def find_by_id(session_id: str, tool: str = "auto", deadline: Deadline | None = None) -> list[SessionRef]:
     """Fast exact-id lookup using the log file naming conventions (no full scan)."""
     if not SAFE_ID_RE.fullmatch(session_id):
         return []
-    found: list[tuple[ToolName, Path]] = []
-    if tool in ("auto", "claude"):
-        found += [("claude", p) for p in (claude_home() / "projects").glob(f"*/{session_id}.jsonl")]
-    if tool in ("auto", "codex"):
-        found += [("codex", p) for p in (codex_home() / "sessions").rglob(f"rollout-*{session_id}.jsonl")]
-    return [r for r in _refs(found) if r.id == session_id or r.path.stem == session_id]
+    found = _glob(tool, f"*/{session_id}.jsonl", f"rollout-*{session_id}.jsonl", deadline)
+    return [r for r in _refs(found, deadline) if r.id == session_id or r.path.stem == session_id]
 
 
 def _resolve(path: str) -> Path | None:
     try:
-        return Path(path).expanduser().resolve()
+        return safe_path(path).resolve()
     except (OSError, RuntimeError, ValueError):
         return None
 

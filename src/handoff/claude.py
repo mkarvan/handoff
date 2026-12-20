@@ -9,6 +9,7 @@ from typing import Any
 
 from handoff.models import (
     RANK_OUTPUT,
+    Deadline,
     Session,
     Todo,
     ToolCall,
@@ -18,7 +19,6 @@ from handoff.models import (
     as_str,
     identity,
     iter_jsonl,
-    normalize_command,
 )
 
 EDIT_TOOLS = {"Edit", "Write", "MultiEdit", "NotebookEdit"}
@@ -44,7 +44,8 @@ META_PREFIXES = (
     "[Request interrupted",
     "This session is being continued from a previous conversation",
 )
-EXIT_RE = re.compile(r"^\s*Exit code:?\s*(-?\d+)", re.MULTILINE)
+EXIT_RE = re.compile(r"^\s*Exit code:?\s*(-?\d{1,9})\b", re.MULTILINE)
+RECORD_TYPES = {"user", "assistant", "system", "summary", "attachment", "progress"}
 TASK_ID_RE = re.compile(r"\bTask #([A-Za-z0-9_-]+)")
 CHECKBOX_RE = re.compile(r"\s*[-*]\s*\[( |x|X)\]\s*(.+)")
 
@@ -62,7 +63,7 @@ def _text_of(content: Any) -> str:
     for b in as_list(content):
         if isinstance(b, str):
             parts.append(b)
-        elif isinstance(b, dict) and b.get("type") in (None, "text"):
+        elif isinstance(b, dict) and (b.get("type") is None or b.get("type") == "text"):
             t = b.get("text")
             parts.append(t if isinstance(t, str) else "")
     return "\n".join(p for p in parts if p)
@@ -73,8 +74,9 @@ def _call_from_tool_use(block: dict[str, Any], cwd: str) -> ToolCall:
     inp = as_dict(block.get("input"))
     cid = as_str(block.get("id"))
     path = as_str(inp.get("file_path")) or as_str(inp.get("notebook_path")) or as_str(inp.get("path"))
+    full = json.dumps(inp, sort_keys=True, default=str)  # identity uses the complete arguments
     if name in EDIT_TOOLS:
-        return ToolCall(cid, name, "edit", path, [path] if path else [], cwd=cwd)
+        return ToolCall(cid, name, "edit", path, [path] if path else [], cwd=cwd, key=identity(name, full, cwd))
     if name in READ_TOOLS:
         return ToolCall(cid, name, "read", path, reads=[path] if path else [], cwd=cwd)
     if name in SEARCH_TOOLS:
@@ -83,12 +85,12 @@ def _call_from_tool_use(block: dict[str, Any], cwd: str) -> ToolCall:
         return ToolCall(cid, name, "search", pattern + where, searches=[pattern + where] if pattern else [], cwd=cwd)
     if name in SHELL_TOOLS:
         command = as_str(inp.get("command")) or as_str(inp.get("bash_id"))
-        key = identity(name, "shell", normalize_command(command), cwd, as_str(inp.get("run_in_background")))
+        key = identity(name, "shell", command, cwd, as_str(inp.get("run_in_background")))
         return ToolCall(cid, name, "shell", command, cwd=cwd, key=key)
     if name in TODO_TOOLS:
         return ToolCall(cid, name, "todo", name, cwd=cwd)
     summary = as_str(inp.get("description")) or as_str(inp.get("prompt")) or as_str(inp.get("url"))
-    key = identity(name, "other", json.dumps(inp, sort_keys=True, default=str)[:20000])
+    key = identity(name, "other", full, cwd)
     return ToolCall(cid, name, "other", summary.splitlines()[0] if summary else "", cwd=cwd, key=key)
 
 
@@ -120,10 +122,14 @@ class _Tasks:
             self._apply_plan(name, inp)
 
     def finish(self) -> None:
-        """Unanswered plan snapshots still describe intent; unconfirmed task mutations don't."""
-        for name, inp in self.pending.values():
-            if name in ("TodoWrite", "ExitPlanMode"):
-                self._apply_plan(name, inp)
+        """Unanswered mutations are never applied; the last unanswered plan snapshot is kept
+        separately as an unconfirmed intention."""
+        plans = [(n, i) for n, i in self.pending.values() if n in ("TodoWrite", "ExitPlanMode")]
+        if plans:
+            confirmed = self.session.todos
+            self.session.todos = []
+            self._apply_plan(*plans[-1])
+            self.session.unconfirmed_todos, self.session.todos = self.session.todos, confirmed
         self.pending.clear()
 
     def _update(self, inp: dict[str, Any]) -> None:
@@ -164,20 +170,21 @@ def _task_id(extra: Any, output: str) -> str:
     return m.group(1) if m else ""
 
 
-def parse_claude(path: Path) -> Session:
-    session = Session(tool="claude", path=path, id=path.stem)
+def parse_claude(path: Path, deadline: Deadline | None = None) -> Session:
+    session = Session(tool="claude", path=path)
     tasks = _Tasks(session)
-    seen_id = False
-    for entry in iter_jsonl(path, session):
+    for entry in iter_jsonl(path, session, deadline):
         if entry.get("isSidechain") is True:
             continue
-        sid = as_str(entry.get("sessionId"))
-        if sid and not seen_id:
-            session.id, seen_id = sid, True
+        kind = entry.get("type")
+        if isinstance(kind, str) and kind in RECORD_TYPES and (
+            "sessionId" in entry or "message" in entry or kind == "summary"
+        ):
+            session.records += 1
+        session.record_id(entry.get("sessionId"))
         session.set_cwd(entry.get("cwd"))
         session.git_branch = as_str(entry.get("gitBranch")) or session.git_branch
         session.version = as_str(entry.get("version")) or session.version
-        kind = entry.get("type")
         msg = as_dict(entry.get("message"))
 
         if kind == "user":
@@ -187,6 +194,7 @@ def parse_claude(path: Path) -> Session:
         elif kind == "system":
             session.note_limit(as_str(entry.get("content")), source="error")
     tasks.finish()
+    session.id = session.id or path.stem  # filename only when the log records no id
     return session
 
 
