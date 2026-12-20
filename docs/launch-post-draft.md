@@ -8,7 +8,7 @@ so the post has no link yet.
 ```text
 Hit your Claude Code or Codex usage limit and the input box locks? The next agent starts blind.
 
-handoff reads the stuck agent's session log straight from disk, adds your git state, and writes a HANDOFF.md with the goal, what's done, files changed, failing tests and open TODOs.
+handoff reads the stuck session's log from disk, adds your git state, and writes a HANDOFF.md: goal, what's done, files changed, failing tests, open TODOs.
 
 Runs on its own via hooks. No LLM calls, no network.
 ```
