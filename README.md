@@ -17,6 +17,12 @@ read in one pass.
 > add `HANDOFF.md` to your `.gitignore` (or global gitignore) and review it before sharing
 > or committing.
 
+## Demo
+
+![handoff demo](docs/demo.gif)
+
+Claude Code starts a task and stops with a test still failing. `handoff` writes `HANDOFF.md` from the Claude Code session log, and Codex reads it and finishes the task with all tests passing. The GIF is a replay of the real recorded output of those runs.
+
 ## Install
 
 ```bash
