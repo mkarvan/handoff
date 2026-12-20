@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "handoff-md"
-version = "0.2.0"
+version = "0.3.0"
 description = "Write HANDOFF.md from Claude Code / Codex session logs + git state when an agent hits its usage limit."
 readme = "README.md"
 requires-python = ">=3.10"

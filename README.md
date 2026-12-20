@@ -137,6 +137,7 @@ Read HANDOFF.md first — you are taking over a Claude Code session that stopped
 ```
 handoff [--tool auto|claude|codex] [--session ID|PATH] [--cwd DIR] [-o FILE]
         [--stdout] [--no-git] [--list [--all]] [--hook] [--redact]
+        [--full [--transcript-max-output N]]
 handoff install-hook   [--target|--tool all|claude|codex] [--scope user|project]
                        [--claude-settings PATH] [--codex-config PATH]
                        [--events Stop,SessionEnd] [--allow-unknown-events]
@@ -158,10 +159,76 @@ report generation, `--tool` picks which agent's *logs* to read.)
 | `--no-git` | Skip `git status` / `git diff`. `git rev-parse --show-toplevel` still runs so sessions anywhere in the repo match. |
 | `--list` | List sessions for this repo (`--all`: every project) and exit. Does not collect git status/diffs. |
 | `--hook` | Hook mode (see below). |
-| `--redact` | Mask common secrets before rendering: Anthropic (`sk-ant-…`), OpenAI (`sk-…`, `sk-proj-…`), GitHub (`ghp_…`, `github_pat_…`), AWS access key ids and `aws_secret_access_key=…`, Slack, Google and GitLab tokens, JWTs, `Bearer …`/`Authorization:` values, private-key blocks, URL passwords, and `*api_key=` / `*token=` / `*secret=` / `*password=` assignments. Matches become `[REDACTED]`. Off by default. |
+| `--redact` | Mask common secrets before rendering: Anthropic (`sk-ant-…`), OpenAI (`sk-…`, `sk-proj-…`), GitHub (`ghp_…`, `github_pat_…`), AWS access key ids and `aws_secret_access_key=…`, Slack, Google and GitLab tokens, JWTs, `Bearer …`/`Authorization:` values, private-key blocks, URL passwords, and `*api_key=` / `*token=` / `*secret=` / `*password=` assignments (quoted values and shell-quoted assignments such as `'DB_PASSWORD=a b'` are masked whole; shell commands are split into shell words first, so a value hidden behind shell quoting such as `env 'DB_PASSWORD=it'"'"'s x' make` or `DB_PASSWORD=a,b` is masked whole too, also when the command appears backslash-escaped in output). Matches become `[REDACTED]`. Off by default. Also applies to the `--full` transcript. |
+| `--full` | Also write a readable full transcript next to the output: `<stem>-transcript<suffix>` (`HANDOFF.md` → `HANDOFF-transcript.md`). See below. |
+| `--transcript-max-output N` | With `--full`: max characters kept per tool output in the transcript (default 4000; `0` = unlimited). Longer outputs keep head and tail with an "omitted" marker. |
 
 Contradictory combinations are rejected: `--all` without `--list`; `--list` with
-`--session`, `--stdout`, `-o` or `--hook`; `--hook` with `--session`, `--stdout` or `--cwd`.
+`--session`, `--stdout`, `-o`, `--full` or `--hook`; `--hook` with `--session`, `--stdout` or
+`--cwd`; `--full` with `--stdout`; `--transcript-max-output` without `--full`. `--hook --full` is accepted but the transcript is not
+written (hooks run under a deadline); a warning is printed.
+
+### Full transcript (`--full`)
+
+HANDOFF.md is a lossy summary. `handoff --full` additionally writes `HANDOFF-transcript.md`:
+the session in chronological order, so an agent taking over (for example Codex after Claude
+Code hit a usage limit) can read the whole history, not just the summary.
+
+- Every real user prompt and every assistant message, in full. Non-empty thinking/reasoning
+  is included (Claude often stores only a signature; Codex reasoning is usually encrypted
+  and shown as a note).
+- Every tool call with its complete input. `Edit`/`MultiEdit`/`Write`/`NotebookEdit` and
+  Codex `apply_patch` are shown as the exact text to replace and the replacement (or the full
+  file content / patch), so you can see what change was attempted. Exact text is split on
+  `\n` only and each block states whether it ends with a newline (and whether it contains CR
+  characters), so whitespace-only edits stay visible. Shell commands are also split on `\n`
+  only; a `[bash, -lc, script]` argv shows the script plus the shell and flag it ran with,
+  other argv lists are shell-joined. Codex file changes reported only as unified diffs are
+  shown as recorded (ordinary fences, no line-ending note).
+- Each tool result directly after its call, labelled **OK**, **FAILED**, **REJECTED/DENIED**
+  (refused by the user or the permission system, including Codex declined commands), or
+  **NO RESULT RECORDED**. A rejected edit says that it was *not* applied; a failed edit says
+  the log does not confirm whether it was applied (fully, partly or not at all).
+- Only conversation records are read: Claude `user`/`assistant` (and error-carrying `system`)
+  records; for Codex, `response_item`s are the main stream, and `event_msg` records add what
+  they alone carry: commands, web searches (with result `ref_id`s) and file changes run
+  inside a call (shown between the call and its result), declined/failed statuses, errors,
+  and user/assistant messages whose `response_item` copy is missing (older `user_message` /
+  `agent_message` events included; mirrored copies are not repeated). Request blobs, system
+  prompts, developer instructions, attachments, environment-context injections and subagent
+  (sidechain) records are left out. The footer counts some of these (harness/context
+  messages, sidechain records, malformed or oversized lines), not every omitted record:
+  request blobs, system/developer prompts and unrecognized records are not counted.
+- Codex tool output is decoded in full before the limit is applied (head and tail are kept
+  from the real output); JSON results that are not an output envelope are shown as JSON, and
+  envelope fields not otherwise shown (e.g. `metadata.duration_seconds`) follow the output.
+- Nested Codex events (commands, web searches, file changes) are placed under the `exec`
+  script that ran them by id, or when exactly one script can be running; when several could
+  be, the event is shown on its own in log order rather than guessed.
+- All transcript text sits in fenced blocks, so it cannot inject headings or raw HTML. The
+  file is written atomically with mode `0600`, like HANDOFF.md, and HANDOFF.md links to it.
+  Both files carry the same **generation** id: if they differ (for example the second write
+  failed), they come from different runs. Concurrent `handoff` runs writing the same
+  directory are serialized with an advisory `flock` on the output directory, which also
+  pins it: the checks, the lock and both writes use one opened directory, so swapping a
+  parent directory mid-run cannot redirect them. Hooks take the same lock but only wait
+  until their deadline; if they cannot get it in time they skip the update. The lock is
+  advisory and best effort: on Windows, and on filesystems without `flock` support (some
+  network filesystems), writers are not serialized.
+- It can be large and contains raw tool output: use `--redact`, and review it before sharing.
+  Mode `0600` does not stop Git from staging it: keep it out of commits, e.g. add
+  `HANDOFF.md` and `HANDOFF-transcript.md` to `.git/info/exclude` (or `.gitignore`), or write
+  it outside the repository with `-o DIR/HANDOFF.md`.
+- What it does not contain: sidechain (subagent) conversations, system/developer prompts and
+  other omitted records (partly counted in the footer), JSONL lines over 32 MiB (skipped), tool
+  outputs beyond the per-output limit unless `--transcript-max-output 0`, and log formats
+  handoff does not recognize. Unlike the summary, the transcript is built in memory: memory
+  use grows with the session log (roughly a few times the size of the rendered transcript).
+
+```sh
+handoff --full                                # HANDOFF.md + HANDOFF-transcript.md
+handoff --full --transcript-max-output 0      # keep every tool output in full
+```
 
 **Session matching.** A session belongs to the directory it *started* in (its first
 recorded `cwd`, symlinks resolved). It matches when that directory is the current
@@ -192,7 +259,8 @@ add headings, hide sections behind HTML comments, or inject links.
 - **Files Changed**: `git status --porcelain` (parsed from `-z` output, so unusual
   filenames and renames are preserved), `git diff --stat`, `git diff --cached --stat`, plus
   files changed according to the log. Only edits whose tool result succeeded are listed as
-  done; failed/rejected edits and edits without a recorded result are listed separately.
+  done; failed/rejected edits and edits without a recorded result are listed separately
+  (edits refused by the user or permission system are marked *rejected/denied; not applied*).
   Sources: Claude `Edit`/`Write`/`MultiEdit`/`NotebookEdit` and `Bash` results with
   `bashEditDiff`; Codex `apply_patch` (including heredocs in shell), `>`/`>>` redirects,
   `tee` and `sed -i`. Relative paths resolve against the working directory recorded for
@@ -205,7 +273,23 @@ add headings, hide sections behind HTML comments, or inject links.
   `is_error`). Deduplicated by the full command, working directory and arguments; a later
   successful run of exactly the same call (exact command text and complete arguments, not a
   normalized or clipped form) marks a failure as resolved. Up to 8 are shown;
-  the Next-Agent Prompt counts all unresolved ones. Tool uses you rejected are ignored.
+  the Next-Agent Prompt counts all unresolved ones.
+  Tool calls that were **rejected or denied** by the user or the permission system are not
+  failures: they are listed under a separate "Rejected or denied by the user / permission
+  system (not failures)" heading (the command, or the edit tool and file, plus a short
+  reason), and the Next-Agent Prompt says they must not be retried without the user's
+  approval instead of asking to fix them. Recognized refusals: Claude Code's non-interactive
+  "Permission for this tool use was denied … requires approval" (2.1.3xx), "This command
+  requires approval", "… was blocked. For security …", "The user doesn't want to proceed
+  with this tool use", explicit-approval refusals and hook blocks; Codex commands and file
+  changes with status `declined` / `rejected` / `denied`. A text refusal counts only when the
+  result is already marked as an error *and* the output starts with the harness's own refusal
+  message, so application errors that mention "requires approval" or "denied by policy" stay
+  failures. Codex results are never matched against those Claude Code messages (their text is
+  raw program output); besides structured statuses, the only Codex text rule is a shell /
+  `apply_patch` / `exec` result with no exit code whose output starts with "… rejected by
+  user", which Codex writes without an error flag. The decision is made on the full output before it is shortened.
+  HANDOFF.md and the `--full` transcript use the same rule.
 - **Open TODOs**: unfinished items from `TodoWrite`, `TaskCreate`/`TaskUpdate` (using the
   task ids from the results), `ExitPlanMode` checklists, and Codex `update_plan`, plus
   `- [ ]`, `TODO:`, and "Next steps:" bullets in recent assistant messages. Plan and task
@@ -217,6 +301,15 @@ add headings, hide sections behind HTML comments, or inject links.
   `spend_control_reached`). *Possible* when only an assistant message looks like a limit
   banner: the whole message must be short and read like "You've hit your limit · resets …",
   so replies that quote or discuss such messages are not flagged.
+
+## Orchestrators (Grok Bot, scripts, other agents)
+
+If something drives Claude Code and Codex for you and should switch agents when one hits a
+usage limit, give it [`skills/lossless-handoff/SKILL.md`](skills/lossless-handoff/SKILL.md).
+It is an agent skill (YAML frontmatter + instructions): detect the stop yourself, run
+`handoff --tool <claude|codex> --full --redact`, check the result (including any
+rejected/denied actions, which need the user's approval rather than a retry), and start the
+other agent with HANDOFF.md and HANDOFF-transcript.md.
 
 ## Hooks
 
@@ -325,7 +418,8 @@ setup is not covered by handoff's tests.
   (the last 4,000 characters per failed call, a short excerpt for successful ones), prompts
   and assistant messages are kept as a bounded rolling window (the first prompt plus the most
   recent ones), and JSONL lines over 32 MiB are skipped without being buffered, so very large
-  logs don't blow up memory.
+  logs don't blow up memory when writing HANDOFF.md. The `--full` transcript is different: it
+  is built in memory and grows with the log.
 - Codex `notify` doesn't fire when a turn aborts (e.g. on a usage-limit error), so the file
   may be one turn old; use the wrapper above to refresh on exit.
 - Claude `Stop` hooks don't fire when a turn ends on an API error. `SessionEnd` (on quit)

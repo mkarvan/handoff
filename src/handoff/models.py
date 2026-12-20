@@ -12,6 +12,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any, Iterator, Literal
 
+from handoff.rejection import is_rejection, refusal_reason
+
 ToolName = Literal["claude", "codex"]
 # shell: a command run in a shell; edit: a file-editing tool; read: a file read;
 # search: a glob/grep-style lookup (patterns, not confirmed files); todo: plan tools.
@@ -173,11 +175,16 @@ class ToolCall:
     cwd: str = ""  # working directory recorded for this call, if any
     key: str = ""  # identity of the exact, unclipped invocation used for failure dedup
     inferred: list[str] = field(default_factory=list)  # files a shell command *may* write (conditional)
+    # The summary as ``--redact`` shows it, when it was built from structured data that must be
+    # masked before it became text (an argv list: credential items masked before shell joining).
+    redacted_summary: str | None = None
 
     def __post_init__(self) -> None:
         if not self.key:  # computed from the full summary, before display clipping
             self.key = identity(self.name, self.kind, self.summary, self.cwd, self.files)
         self.summary = bounded_head(self.summary, MAX_SUMMARY_CHARS)
+        if self.redacted_summary is not None:
+            self.redacted_summary = bounded_head(self.redacted_summary, MAX_SUMMARY_CHARS)
 
 
 # Result provenance, weakest to strongest. Stronger evidence decides status on merge.
@@ -193,8 +200,17 @@ class ToolResult:
     is_error: bool = False
     rank: int = RANK_OUTPUT
     files: list[str] = field(default_factory=list)  # files confirmed changed by result metadata
+    # Refused by the user / permission system (not run, not applied). Decided from the *full*
+    # output before it is clipped below (None = classify now); kept explicitly through merges
+    # so neither clipping nor a longer, weaker excerpt can turn a refusal into a failure.
+    rejected: bool | None = None
+    reason: str = ""  # first sentence of the refusal message, when rejected
 
     def __post_init__(self) -> None:
+        if self.rejected is None:
+            self.rejected = is_rejection(self.output, self.failed)
+        if self.rejected and not self.reason:
+            self.reason = refusal_reason(self.output)
         self.output = bounded_tail(self.output)
 
     @property
@@ -213,19 +229,22 @@ def merge_result(prev: ToolResult | None, new: ToolResult) -> ToolResult:
     files = list(dict.fromkeys(prev.files + new.files))
     if new.rank > prev.rank:
         out = new.output or prev.output
-        return ToolResult(out, new.exit_code, new.is_error, new.rank, files)
+        return ToolResult(out, new.exit_code, new.is_error, new.rank, files, bool(new.rejected), new.reason)
     if new.rank < prev.rank:
         out = prev.output or new.output
         if prev.failed and new.output and len(new.output) > len(prev.output):
             out = new.output  # keep the more useful excerpt, but not the weaker status
-        return ToolResult(out, prev.exit_code, prev.is_error, prev.rank, files)
+        return ToolResult(out, prev.exit_code, prev.is_error, prev.rank, files, bool(prev.rejected), prev.reason)
+    # equal rank: failure and refusal evidence are both sticky
+    rejected = bool(prev.rejected or new.rejected)
+    reason = (prev.reason if prev.rejected else new.reason) if rejected else ""
     exit_code = new.exit_code if new.exit_code is not None else prev.exit_code
     if prev.exit_code not in (None, 0) and exit_code == 0:
         exit_code = prev.exit_code
     out = new.output if new.output else prev.output
     if prev.failed and not new.failed and prev.output:
         out = prev.output
-    return ToolResult(out, exit_code, prev.is_error or new.is_error, new.rank, files)
+    return ToolResult(out, exit_code, prev.is_error or new.is_error, new.rank, files, rejected, reason)
 
 
 @dataclass

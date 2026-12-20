@@ -13,6 +13,9 @@ import posixpath
 import re
 from dataclasses import dataclass, field
 
+SHELLS = {"sh", "bash", "zsh", "dash", "fish", "ash", "ksh"}
+SHELL_FLAG_RE = re.compile(r"-[a-z]*c[a-z]*")  # -c, -lc, -ic, -lic, ...
+
 PATCH_FILE_RE = re.compile(r"^\*\*\* (?:Update|Add|Delete) File: (.+)$|^\*\*\* Move to: (.+)$", re.MULTILINE)
 HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][\w-]*)\1")
 READ_CMDS = {"cat", "head", "tail", "nl", "less", "more", "bat", "wc", "sed"}

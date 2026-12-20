@@ -1,0 +1,99 @@
+# Changelog
+
+## 0.3.0 "lossless" (unreleased)
+
+### Added
+- `handoff --full` also writes a readable, chronological full transcript next to the output
+  (`HANDOFF.md` → `HANDOFF-transcript.md`): every user prompt and assistant message, every tool
+  call with its complete input (exact edit text, full `Write` content, `apply_patch` patches),
+  and each result labelled OK / FAILED / REJECTED/DENIED / NO RESULT RECORDED. Codex nested
+  commands, web searches and file changes are shown under the call that ran them. HANDOFF.md
+  links to the transcript and its Next-Agent Prompt points at it. Each file is written
+  atomically with mode 0600, the transcript first (a new summary never points at a missing
+  transcript). Both files name the same generation id, so a mismatch (e.g. HANDOFF.md failed to
+  write after the transcript was replaced) is visible; concurrent runs writing the same
+  directory are serialized with an advisory lock where supported. Hook updates take the same
+  lock, waiting only until their deadline; if the lock is busy that long they skip the update.
+- Codex tool output in the transcript is decoded losslessly (the limit is applied only when
+  rendering); non-envelope JSON results and extra envelope fields are kept. Legacy
+  `exec_command_end` / `patch_apply_end` completions are shown.
+- `--transcript-max-output N` (with `--full`): characters kept per tool output in the
+  transcript, head and tail (default 4000; `0` = unlimited).
+- `skills/lossless-handoff/SKILL.md`: an agent skill for orchestrators that switch between
+  Claude Code and Codex when one stops (always uses `--redact`).
+
+### Changed
+- Tool calls rejected or denied by the user or the permission system are no longer reported as
+  failures. They are listed separately under "Failing Tests & Commands" ("Rejected or denied by
+  the user / permission system (not failures)"), denied edits show as "rejected/denied; not
+  applied" under "Files Changed", and the Next-Agent Prompt says not to retry them without the
+  user's approval instead of asking to fix them. Recognizes Claude Code 2.1.3xx's
+  non-interactive "Permission for this tool use was denied … requires approval", "This command
+  requires approval", "… was blocked. For security …" and explicit-approval refusals, besides
+  the older "doesn't want to proceed" wording and Codex declined / "rejected by user" results.
+  HANDOFF.md and the transcript share one detection rule (`handoff.rejection`): a structured
+  Codex status `declined` / `rejected` / `denied` (commands and file changes), or a Claude Code
+  result already marked as an error whose output *starts with* a known harness refusal message
+  (Codex command output is raw program text and is never matched against these). The
+  decision is made on the full output, before it is shortened, and is kept through merges.
+- Codex shell / `apply_patch` / `exec` outputs that start with "exec command rejected by user" /
+  "patch rejected by user" (no exit code and no error flag in the log) now count as refused and
+  not applied instead of as successful edits; this is the only unflagged case. In both
+  HANDOFF.md and the transcript, this text-only evidence is overridden by an explicit
+  `success: true`, an error flag, a recorded exit code, or a structured completion of the same
+  call (a `CommandExecution` / `FileChange` item with a final status such as `completed` or
+  `failed`, with or without an exit code, or a `patch_apply_end` with a success flag),
+  whichever record comes first. `in_progress` / `pending` items are not completions.
+- A Codex `FileChange` item with a final status is the result of its `apply_patch` call:
+  `completed` confirms the edit, `failed` lists it as failed, in both files (the transcript no
+  longer also says "NO RESULT RECORDED"). A completed file change made inside a code-mode
+  `exec` script (no matching call) is listed as a confirmed edit; before, only refused file
+  changes were reported. Only an affirmative completion confirms: a file change with a
+  missing, `pending`, `in_progress` or unknown status is an unconfirmed edit in HANDOFF.md
+  and is labelled `NOT CONFIRMED` in the transcript.
+- A Codex code-mode `exec` script that reports "Script failed" (directly or through `wait`) is
+  now listed as a failing command in HANDOFF.md, as it already was in the transcript, even when
+  the script's own printed output contains "Exit code: 0". Conversely, an `Exit code: N`
+  printed by the script (after the wrapper's `Output:` line) no longer marks a
+  "Script completed" result as failed in either file; only the wrapper header counts.
+- `--redact` masks credential-bearing Codex argv items on the raw list, before shell joining
+  or quoting, in both files: a whole assignment whose key names a password/secret/token/key
+  (`DB_PASSWORD=abc' def`) keeps the key and loses the value, and the item after a credential
+  flag (`--password VALUE`, `--api-key VALUE`) is masked whole. Argv lists inside JSON tool
+  input get the same treatment; the script of `sh -c` stays shell text. The text patterns
+  still run as a second pass.
+- `--redact` also applies to the transcript; strings inside JSON are redacted before they are
+  serialized, and `key=\"value\"` assignments inside JSON text are caught too.
+- `--redact` masks quoted credential values (`password="two words"`, `"token": "a,b;c"`)
+  through their closing quote instead of stopping at the first space or separator, and masks
+  string values stored under credential-named JSON keys (`{"password": ...}`) as a whole.
+  A whole assignment inside shell quotes, as a shell-joined Codex argv item is written
+  (`env 'DB_PASSWORD=abc def' make`, `"--api-key=a b"`, `'K=it'"'"'s x'`), is masked through
+  its closing quote, and an argv item that is a whole assignment is masked after `=`, spaces
+  included. Quoted pieces glued to an unquoted value (`K=abc'def ghi'`) and backslash-escaped
+  spaces are part of the value. Unquoted values still end at whitespace; values shorter than 6
+  characters and quoted prose such as `"Password: at least 8 characters"` are left alone.
+- `--redact` reads shell scripts as shell words before the text patterns run (Codex `bash -lc`
+  scripts, Claude Bash commands, commands echoed in output), so a credential value hidden
+  behind quoting or separators is masked whole: `env 'DB_PASSWORD=abc'"'"' def' make`,
+  `DB_PASSWORD=abc,def`, `--password 'a b'`, nested `bash -lc '...'` and heredoc lines. Lines
+  with backslash-escaped quotes (a command shown in Python repr form, such as
+  `['env \'DB_PASSWORD=abc\'"\'"\' def\' make']`) are also read unescaped, an unquoted value
+  whose apostrophe opens a quote that is never closed (`DB_PASSWORD=abc' def`) is masked to the
+  end of the line (or of its Markdown code span), and an apostrophe earlier in prose no longer
+  makes a quoted assignment swallow the rest of the line.
+- The output writer opens and validates the destination directory once per run (the opened
+  directory must be the one the path resolves to and, for hooks, inside the repository) and
+  performs every later step through that descriptor (POSIX): target checks, the lock, the
+  generated-file check and both writes. Swapping a parent directory mid-run cannot redirect
+  either file.
+- `HANDOFF-transcript.md` is in this repository's `.gitignore`; the README recommends excluding it.
+
+### Rules
+- `--full` cannot be combined with `--stdout` or `--list`; `--transcript-max-output` requires
+  `--full`. `--hook --full` is accepted, but the transcript is skipped with a warning (hooks run
+  under a deadline).
+
+## 0.2.0
+
+- Published on PyPI as `handoff-md` (the command stays `handoff`).
