@@ -23,7 +23,10 @@ from handoff.hooks import (
     uninstall_codex,
 )
 
-tomllib = pytest.importorskip("tomllib")
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    tomllib = pytest.importorskip("tomli")
 
 EXISTING = {
     "model": "opus",
@@ -295,7 +298,8 @@ def test_codex_legacy_notify_is_upgraded(tmp_path: Path, toml_mode) -> None:
 def test_codex_invalid_toml_refused(tmp_path: Path) -> None:
     path = tmp_path / "config.toml"
     path.write_text("model = \n[[[")
-    with pytest.raises(HookError, match="not valid TOML"):
+    # 3.11+ rejects it via tomllib; 3.10's scanner refuses it as unanalysable.
+    with pytest.raises(HookError, match="not valid TOML|cannot safely analyse"):
         install_codex(path)
     assert path.read_text() == "model = \n[[["
 
