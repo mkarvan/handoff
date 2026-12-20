@@ -10,7 +10,7 @@ Hit your Claude Code or Codex usage limit and the input box locks? The next agen
 
 handoff reads that session's log from disk plus your git state and writes a HANDOFF.md: goal, what's done, files changed, failing tests, TODOs.
 
-Can run on its own via hooks. No LLM calls.
+Can run on its own via hooks.
 ```
 
 ## Option B: short thread
