@@ -331,3 +331,7 @@ setup is not covered by handoff's tests.
   `sed -i`. Redirect targets containing `$VAR` or command substitutions are ignored. Other
   ways a script can modify files are not detected.
 - Sub-agent (sidechain) transcripts are ignored.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
