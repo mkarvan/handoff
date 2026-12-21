@@ -6,9 +6,10 @@
 - `handoff --full` also writes a readable, chronological full transcript next to the output
   (`HANDOFF.md` → `HANDOFF-transcript.md`): every user prompt and assistant message, every tool
   call with its complete input (exact edit text, full `Write` content, `apply_patch` patches),
-  and each result labelled OK / FAILED / REJECTED/DENIED / NO RESULT RECORDED. Codex nested
+  and each result labelled OK / FAILED / REJECTED/DENIED / NO RESULT RECORDED /
+  NOT CONFIRMED. Codex nested
   commands, web searches and file changes are shown under the call that ran them. HANDOFF.md
-  links to the transcript and its Next-Agent Prompt points at it. Each file is written
+  names the transcript (with the generation id) and its Next-Agent Prompt points at it. Each file is written
   atomically with mode 0600, the transcript first (a new summary never points at a missing
   transcript). Both files name the same generation id, so a mismatch (e.g. HANDOFF.md failed to
   write after the transcript was replaced) is visible; concurrent runs writing the same
@@ -83,21 +84,35 @@
   end of the line (or of its Markdown code span), and an apostrophe earlier in prose no longer
   makes a quoted assignment swallow the rest of the line.
 - `--redact` masks the whole value of a line that is only a credential assignment, as in a
-  `.env` / config file or a diff of one, commas and semicolons included: `DB_PASSWORD=a;b`,
-  `+DB_PASSWORD=a,b`, `export API_TOKEN=a;b`, `  password: a;b`, also when the line is a quoted
+  `.env` / config file or a diff of one, commas and semicolons included: `DB_PASSWORD=apple;pie`,
+  `+DB_PASSWORD=one,two`, `export API_TOKEN=apple;pie`, `  password: apple;pie`, also when the line is a quoted
   string in code (shell commands with a blank after `;`, such as `DB_PASSWORD=x; make test`, keep
   `; make test`; a short list under a bare `token` key, such as `token: one,two`, and a literal
-  there such as `token: false,` are kept; under any other key `DB_PASSWORD=false;` or
-  `API_KEY: false,` is masked). Password aliases count as credential keys: `pwd`, `pass`,
+  there such as `token: false,` are kept; under any other key a literal followed by a separator,
+  such as `DB_PASSWORD=false;`, `DB_PASSWORD = false,`, `password: true,` or `API_KEY: true;`,
+  is masked, except `none` / `nil` with a single separator in a `key:` line, such as
+  `password: none,`, and Python's `password=None,`, which stay readable). The first word of a YAML value that goes on after a blank is masked when it holds
+  a separator (`password: apple;pie more`; a literal such as `true,` stays
+  readable when more text follows it). Password aliases count as credential keys: `pwd`, `pass`,
   `passphrase`, `passcode`, `credentials`, also with a prefix (`mysql_pwd`, `DB_PASS`) or as a
-  quoted YAML key (`"password": a;b`); ordinary words (`passport`, `bypass`, `PWD=/path`,
-  `PASS: test-name`) are not. A value on the line after
+  quoted YAML key (`"password": apple;pie`, also inside a quoted string), and so do `signing_key` and
+  `session_key`; ordinary words (`passport`, `bypass`, `PWD=/path`, `PASS: test-name`) are not,
+  but `pass: "value"` at the start of a line (unless the value
+  holds an escaped quote) and `PASS: a;b` (with a separator, e.g. `PASS: apple;pie`) are. A value on the line after
   a credential flag or an empty assignment continued with a backslash
   (`docker login --password \` / `  VALUE`, also with trailing blanks, CRLF, or escaped inside
   serialized JSON) is masked too, including quoted values (also with an escaped quote inside)
   and added or removed diff lines (also indented, tab-indented, or with the marker glued to the
   value, even when the value starts with `-`, `[`, a quoted piece or an earlier `[REDACTED]`
-  with more of the value attached). Literal backslashes in plain config values
+  with more of the value attached). In serialized text (once or twice serialized) the shell word is usually masked through
+  escaped blanks, JSON unicode escapes and glued quoted pieces with blanks inside (`prefix\ x`,
+  `prefix"a b"`), also when the quoted piece starts with a blank, comma or semicolon
+  (`prefix" a"`, `prefix",a"`, `prefix' a'`); some adjacent forms still leak (a quoted
+  piece that is empty or only blanks or punctuation, a single-quoted piece starting with a
+  backslash or double quote; see the README Limitations); a quote followed by a
+  list separator with no word before the next quote (`abcdef', 'next'`) or by the end of the
+  string still ends the value; after a diff marker and a blank a value may also start with `-` or `[`, and a
+  mixed-case word such as `--Lemon7xQ` is not taken for an option. Literal backslashes in plain config values
   and in quoted assignments (`"DB_PASSWORD=abc\new-pass"`) stay part of the masked value. Credential key
   matching no longer slows down quadratically on long unbroken strings.
 - The output writer opens and validates the destination directory once per run (the opened
