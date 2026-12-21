@@ -28,7 +28,7 @@ This writes two files (mode 0600):
   a ready-to-paste prompt for the next agent).
 - `HANDOFF-transcript.md`: the full conversation in order: every user prompt and assistant message, every
   tool call with its full input, exact edit text, and each tool result labelled OK, FAILED,
-  REJECTED/DENIED or NO RESULT RECORDED.
+  REJECTED/DENIED, NO RESULT RECORDED or NOT CONFIRMED.
 
 `--redact` masks common secret patterns (best effort); still review before sharing.
 

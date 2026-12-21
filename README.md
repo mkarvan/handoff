@@ -3,19 +3,21 @@
 When Claude Code or Codex hits its usage limit, the input box locks and the agent you
 switch to starts with no context. `handoff` reads the stuck agent's session log from
 disk, adds the repo's git state, and writes a **`HANDOFF.md`** that the next agent can
-read in one pass.
+read in one pass. With **`--full`** it also writes **`HANDOFF-transcript.md`**, a readable
+chronological transcript of the whole session, so the next agent can pick up the full history.
 
 - Stdlib only at runtime, Python 3.10+.
 - Deterministic heuristics, no LLM calls, no network.
 - Reads Claude Code (`~/.claude/projects/**.jsonl`) and Codex (`~/.codex/sessions/**/rollout-*.jsonl`) logs.
 
-> **Sensitive content.** `HANDOFF.md` quotes your prompts, shell commands, failing
+> **Sensitive content.** `HANDOFF.md` (and `HANDOFF-transcript.md`, which `--full` writes)
+> quote your prompts, shell commands, failing
 > command output, local paths and the agent's messages verbatim. Secret redaction is
 > **opt-in**: pass `--redact` to mask common credentials (see below). Without it, a command
 > line with a token, or a test that prints credentials, ends up in the file. Even with it,
 > redaction is pattern-based and best effort. The file is written with `0600` permissions;
 > add `HANDOFF.md` to your `.gitignore` (or global gitignore) and review it before sharing
-> or committing.
+> or committing. With `--full`, also keep `HANDOFF-transcript.md` out of commits.
 
 ## Install
 
@@ -27,6 +29,10 @@ pip install -e '/path/to/handoff[test]' && pytest
 ```
 
 This installs a `handoff` console script (`python -m handoff` also works).
+
+`--full` and the `lossless-handoff` skill need handoff **0.3.0 or newer**
+(`handoff --version`). If PyPI still offers an older version, install from a clone of
+this repository instead: `pipx install /path/to/handoff`.
 
 ## Demo
 
@@ -159,9 +165,9 @@ report generation, `--tool` picks which agent's *logs* to read.)
 | `--no-git` | Skip `git status` / `git diff`. `git rev-parse --show-toplevel` still runs so sessions anywhere in the repo match. |
 | `--list` | List sessions for this repo (`--all`: every project) and exit. Does not collect git status/diffs. |
 | `--hook` | Hook mode (see below). |
-| `--redact` | Mask common secrets before rendering: Anthropic (`sk-ant-…`), OpenAI (`sk-…`, `sk-proj-…`), GitHub (`ghp_…`, `github_pat_…`), AWS access key ids and `aws_secret_access_key=…`, Slack, Google and GitLab tokens, JWTs, `Bearer …`/`Authorization:` values, private-key blocks, URL passwords, and `*api_key=` / `*token=` / `*secret=` / `*password=` assignments (quoted values and shell-quoted assignments such as `'DB_PASSWORD=a b'` are masked whole; shell commands are split into shell words first, so a value hidden behind shell quoting such as `env 'DB_PASSWORD=it'"'"'s x' make` or `DB_PASSWORD=a,b` is masked whole too, also when the command appears backslash-escaped in output). Matches become `[REDACTED]`. Off by default. Also applies to the `--full` transcript. |
+| `--redact` | Mask common secrets before rendering: Anthropic (`sk-ant-…`), OpenAI (`sk-…`, `sk-proj-…`), GitHub (`ghp_…`, `github_pat_…`), AWS access key ids and `aws_secret_access_key=…`, Slack, Google and GitLab tokens, JWTs, `Bearer …`/`Authorization:` values, private-key blocks, URL passwords, and `*api_key=` / `*token=` / `*secret=` / `*password=` assignments (also `pwd`, `pass`, `passphrase`, `passcode` and `credentials` keys) (quoted values and shell-quoted assignments such as `'DB_PASSWORD=a b'` are masked whole; shell commands are split into shell words first, so a value hidden behind shell quoting such as `env 'DB_PASSWORD=it'"'"'s x' make` or `DB_PASSWORD=a,b` is masked whole too, also when the command appears backslash-escaped in output; a line that is only a config assignment, such as `+DB_PASSWORD=a;b` in a diff or `.env`, has its whole value masked, and so does a value on the line after `--password \`). Assigned values shorter than 6 characters are usually left alone. Codex argument lists are masked item by item before they are joined into a command, and in decoded JSON a string stored under a credential-named key (for example a password field) is masked whole. Matches become `[REDACTED]`. Pattern-based and best effort: some edge cases are not caught (see Limitations). Off by default. Also applies to the `--full` transcript. |
 | `--full` | Also write a readable full transcript next to the output: `<stem>-transcript<suffix>` (`HANDOFF.md` → `HANDOFF-transcript.md`). See below. |
-| `--transcript-max-output N` | With `--full`: max characters kept per tool output in the transcript (default 4000; `0` = unlimited). Longer outputs keep head and tail with an "omitted" marker. |
+| `--transcript-max-output N` | With `--full`: max characters kept per tool output in the transcript (default 4000; `0` = unlimited; `N` must be 0 or more). Longer outputs keep head and tail with an "omitted" marker. |
 
 Contradictory combinations are rejected: `--all` without `--list`; `--list` with
 `--session`, `--stdout`, `-o`, `--full` or `--hook`; `--hook` with `--session`, `--stdout` or
@@ -186,8 +192,9 @@ Code hit a usage limit) can read the whole history, not just the summary.
   other argv lists are shell-joined. Codex file changes reported only as unified diffs are
   shown as recorded (ordinary fences, no line-ending note).
 - Each tool result directly after its call, labelled **OK**, **FAILED**, **REJECTED/DENIED**
-  (refused by the user or the permission system, including Codex declined commands), or
-  **NO RESULT RECORDED**. A rejected edit says that it was *not* applied; a failed edit says
+  (refused by the user or the permission system, including Codex declined commands),
+  **NO RESULT RECORDED**, or **NOT CONFIRMED** (a Codex file change or command with no
+  affirmative completion, such as a missing, `pending` or `in_progress` status). A rejected edit says that it was *not* applied; a failed edit says
   the log does not confirm whether it was applied (fully, partly or not at all).
 - Only conversation records are read: Claude `user`/`assistant` (and error-carrying `system`)
   records; for Codex, `response_item`s are the main stream, and `event_msg` records add what
@@ -206,11 +213,15 @@ Code hit a usage limit) can read the whole history, not just the summary.
   script that ran them by id, or when exactly one script can be running; when several could
   be, the event is shown on its own in log order rather than guessed.
 - All transcript text sits in fenced blocks, so it cannot inject headings or raw HTML. The
-  file is written atomically with mode `0600`, like HANDOFF.md, and HANDOFF.md links to it.
+  file is written atomically with mode `0600`, like HANDOFF.md, and HANDOFF.md names it (with
+  the generation id) on a "Full transcript" line. The transcript is written first, so a new
+  summary never points at a missing transcript; if writing HANDOFF.md then fails, the
+  transcript is already replaced and the two generation ids differ, which the error message
+  reports.
   Both files carry the same **generation** id: if they differ (for example the second write
   failed), they come from different runs. Concurrent `handoff` runs writing the same
   directory are serialized with an advisory `flock` on the output directory, which also
-  pins it: the checks, the lock and both writes use one opened directory, so swapping a
+  pins it (on POSIX systems that support directory descriptors): the checks, the lock and both writes use one opened directory, so swapping a
   parent directory mid-run cannot redirect them. Hooks take the same lock but only wait
   until their deadline; if they cannot get it in time they skip the update. The lock is
   advisory and best effort: on Windows, and on filesystems without `flock` support (some
@@ -261,6 +272,9 @@ add headings, hide sections behind HTML comments, or inject links.
   files changed according to the log. Only edits whose tool result succeeded are listed as
   done; failed/rejected edits and edits without a recorded result are listed separately
   (edits refused by the user or permission system are marked *rejected/denied; not applied*).
+  A Codex `FileChange` item with a final status is the result of its `apply_patch` call
+  (`completed` confirms the edit, `failed` lists it as failed), and a completed file change
+  made inside a code-mode `exec` script is listed as a confirmed edit.
   Sources: Claude `Edit`/`Write`/`MultiEdit`/`NotebookEdit` and `Bash` results with
   `bashEditDiff`; Codex `apply_patch` (including heredocs in shell), `>`/`>>` redirects,
   `tee` and `sed -i`. Relative paths resolve against the working directory recorded for
@@ -270,7 +284,9 @@ add headings, hide sections behind HTML comments, or inject links.
   or times out, the section says *Unavailable* rather than *Clean*.
 - **Failing Tests & Commands**: tool results with a non-zero exit code or an error status
   (Codex `CommandExecution` items, legacy `exec_command_end`, `patch_apply_end`, Claude
-  `is_error`). Deduplicated by the full command, working directory and arguments; a later
+  `is_error`). A Codex code-mode `exec`/`wait` script whose wrapper reports "Script failed"
+  counts as failed even if the script printed "Exit code: 0"; an `Exit code: N` printed by
+  the script itself does not mark a "Script completed" result as failed. Deduplicated by the full command, working directory and arguments; a later
   successful run of exactly the same call (exact command text and complete arguments, not a
   normalized or clipped form) marks a failure as resolved. Up to 8 are shown;
   the Next-Agent Prompt counts all unresolved ones.
@@ -288,7 +304,9 @@ add headings, hide sections behind HTML comments, or inject links.
   failures. Codex results are never matched against those Claude Code messages (their text is
   raw program output); besides structured statuses, the only Codex text rule is a shell /
   `apply_patch` / `exec` result with no exit code whose output starts with "… rejected by
-  user", which Codex writes without an error flag. The decision is made on the full output before it is shortened.
+  user", which Codex writes without an error flag. That text-only inference is overridden by
+  an explicit success, an error flag, a recorded exit code, or a structured completion of the
+  same call. The decision is made on the full output before it is shortened.
   HANDOFF.md and the `--full` transcript use the same rule.
 - **Open TODOs**: unfinished items from `TodoWrite`, `TaskCreate`/`TaskUpdate` (using the
   task ids from the results), `ExitPlanMode` checklists, and Codex `update_plan`, plus
@@ -310,6 +328,23 @@ It is an agent skill (YAML frontmatter + instructions): detect the stop yourself
 `handoff --tool <claude|codex> --full --redact`, check the result (including any
 rejected/denied actions, which need the user's approval rather than a retry), and start the
 other agent with HANDOFF.md and HANDOFF-transcript.md.
+
+**Getting the skill.** It lives in this repository and is not part of the PyPI package, so
+clone or download the repository to get it. Then add it to your orchestrator the way that
+tool loads skills: for example, copy the `skills/lossless-handoff/` directory into the
+skills folder your agent reads, or paste the contents of `SKILL.md` into its instructions.
+The skill needs `handoff` 0.3.0 or newer (see [Install](#install)). If `--full` is missing,
+it falls back to plain `handoff --redact` plus the raw log path, and warns that the raw log
+is never redacted.
+
+**What it does.** After each Claude Code or Codex run, the orchestrator checks whether the
+agent stopped early (non-zero exit, a usage/rate-limit message, or an unfinished task). It
+then runs `handoff --tool claude --full --redact` or `handoff --tool codex --full --redact`
+in the project directory (with `--session` if several sessions ran there), checks both
+files, and starts the other agent with a prompt telling it to read HANDOFF.md and then
+HANDOFF-transcript.md, not to redo finished work, and not to retry rejected or denied
+actions without the user's approval. It always passes `--redact`, and reminds you to review
+both files before sharing them, because redaction is best effort.
 
 ## Hooks
 
@@ -411,7 +446,9 @@ setup is not covered by handoff's tests.
 
 - Heuristics only: summaries are the agent's own latest message, not a real summary.
 - Secret redaction is opt-in (`--redact`) and pattern-based; unusual secret formats are not
-  caught.
+  caught, and some edge cases still leak (for example quoted values under a bare `pass:`
+  key, or credential values that continue after a space). Always review redacted files
+  before sharing them.
 - Log formats are internal and change between releases. Parsing targets Claude Code 2.1.x
   and Codex rollouts from the legacy event format up to 0.170 (`item_completed` items).
   Unknown or malformed lines are skipped instead of failing. Stored tool output is bounded
