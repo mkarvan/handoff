@@ -82,6 +82,24 @@
   whose apostrophe opens a quote that is never closed (`DB_PASSWORD=abc' def`) is masked to the
   end of the line (or of its Markdown code span), and an apostrophe earlier in prose no longer
   makes a quoted assignment swallow the rest of the line.
+- `--redact` masks the whole value of a line that is only a credential assignment, as in a
+  `.env` / config file or a diff of one, commas and semicolons included: `DB_PASSWORD=a;b`,
+  `+DB_PASSWORD=a,b`, `export API_TOKEN=a;b`, `  password: a;b`, also when the line is a quoted
+  string in code (shell commands with a blank after `;`, such as `DB_PASSWORD=x; make test`, keep
+  `; make test`; a short list under a bare `token` key, such as `token: one,two`, and a literal
+  there such as `token: false,` are kept; under any other key `DB_PASSWORD=false;` or
+  `API_KEY: false,` is masked). Password aliases count as credential keys: `pwd`, `pass`,
+  `passphrase`, `passcode`, `credentials`, also with a prefix (`mysql_pwd`, `DB_PASS`) or as a
+  quoted YAML key (`"password": a;b`); ordinary words (`passport`, `bypass`, `PWD=/path`,
+  `PASS: test-name`) are not. A value on the line after
+  a credential flag or an empty assignment continued with a backslash
+  (`docker login --password \` / `  VALUE`, also with trailing blanks, CRLF, or escaped inside
+  serialized JSON) is masked too, including quoted values (also with an escaped quote inside)
+  and added or removed diff lines (also indented, tab-indented, or with the marker glued to the
+  value, even when the value starts with `-`, `[`, a quoted piece or an earlier `[REDACTED]`
+  with more of the value attached). Literal backslashes in plain config values
+  and in quoted assignments (`"DB_PASSWORD=abc\new-pass"`) stay part of the masked value. Credential key
+  matching no longer slows down quadratically on long unbroken strings.
 - The output writer opens and validates the destination directory once per run (the opened
   directory must be the one the path resolves to and, for hooks, inside the repository) and
   performs every later step through that descriptor (POSIX): target checks, the lock, the

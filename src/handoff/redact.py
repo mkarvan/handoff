@@ -26,9 +26,29 @@ _SEG_Q = r"(?:'(?![\s,;])[^'\n]*'|\"(?![\s,;])(?:\\.|[^\"\\\n])*\")"
 # JSON or code ("password=abcdef"}) are not part of the value.
 _SEG = r"(?:" + _SEG_Q + r"|[\w@%+=/.~^!#$*?-])"
 # A key naming a credential (api_key, client_secret, DB_PASSWORD, secret_key, ...).
-_NAME = r"[A-Za-z0-9_.-]*(?:api[_-]?key|secret|token|passwd|password|access[_-]?key|private[_-]?key)(?:[_-]?key)?"
-_KEY = r"\b" + _NAME
-_SENSITIVE_KEY = re.compile("(?i)" + _NAME)
+_KW = r"(?:api[_-]?key|secret|token|passwd|password|access[_-]?key|private[_-]?key)"
+_RUN = r"[A-Za-z0-9_.-]"
+# Password aliases (pwd, mysql_pwd, pass, db_pass, passphrase, passcode, credentials): only as
+# a whole key or after a "_" / "." / "-" separator, and only at the end of the key, so that
+# ordinary words (passport, passenger, bypass, compass, pass_through, --passphrase-file) are not
+# keys. The shell's working-directory variable PWD (upper case, alone) is no password.
+_ALIAS = r"(?:pwd|pass|passphrase|passcode|credentials?)"
+_ALIAS_NAME = r"(?!(?-i:PWD)(?!" + _RUN + r"))(?:" + _RUN + r"*[_.-])?" + _ALIAS + r"(?!" + _RUN + r")"
+_NAME = r"(?:" + _RUN + r"*" + _KW + r"(?:[_-]?key)?|" + _ALIAS_NAME + r")"
+# For the free-text "key: value" / "key=value" patterns a bare "pass" is no key: prose and test
+# output use it as a word ("First pass: removed duplicates", "--- PASS: TestLogin").
+_TEXT_NAME = r"(?:" + _RUN + r"*" + _KW + r"(?:[_-]?key)?|(?!pass(?!" + _RUN + r"))" + _ALIAS_NAME + r")"
+# Where a credential key may start: at the start of a run of key characters, or after at most
+# three leading dots/dashes (--password, .api_key), or anywhere after four. A later start in the
+# same run cannot match when the earliest one does not (its prefix can absorb the difference),
+# so this changes no match; it only stops the regex engine from retrying every position of a
+# long run (quadratic: "a-a-a-...-password" took seconds at 8k characters).
+_RUN_START = (r"(?:(?<!" + _RUN + r")|(?<=(?<!" + _RUN + r")[.-])|(?<=(?<!" + _RUN + r")[.-][.-])"
+              r"|(?<=(?<!" + _RUN + r")[.-][.-][.-])|(?<=[.-][.-][.-][.-]))")
+_KEY = r"\b" + _RUN_START + _TEXT_NAME
+_SENSITIVE_KEY = re.compile("(?i)" + _RUN_START + _NAME)
+# Whether text may contain a credential key (a linear pre-check: true whenever _SENSITIVE_KEY.search is).
+_HAS_KEY = re.compile("(?i)(?:" + _KW + r"|pwd|pass|credential)")
 
 # (pattern, replacement). Patterns with a group 1 keep that prefix and mask the rest.
 _PATTERNS: list[tuple[re.Pattern[str], str | int | None]] = [  # None: _mask_wrapped, 0: _mask_unquoted
@@ -53,12 +73,13 @@ _PATTERNS: list[tuple[re.Pattern[str], str | int | None]] = [  # None: _mask_wra
     # "Password: at least 8 characters" is left alone. A value that is itself quoted
     # inside a double-quoted string ("password=\"x\" y") is left to the quoted-value rules
     # below; inside single quotes it can only be shell concatenation ('K='"'"'a b'"'"'').
-    (re.compile(r"(?i)(?<![\w\\])(')(" + _NAME + r"\s*=)([^'\n]*)(?:'" + _SEG + r"*|$)", re.M), None),
-    (re.compile(r"(?i)(?<![\w\\])(\")(" + _NAME + r"\s*=)(?!\s*\\?[\"'])((?:\\.|[^\"\\\n])*)(?:\"" + _SEG + r"*|$)", re.M), None),
-    (re.compile(r"(?i)(\\\")(" + _NAME + r"\s*=)(?!\s*\\?[\"'])((?:(?!\\\")[^\n])*)(?:\\\"|$)", re.M), None),
+    (re.compile(r"(?i)(?<![\w\\])(')(\+?" + _NAME + r"\s*=)([^'\n]*)(?:'" + _SEG + r"*|$)", re.M), None),
+    (re.compile(r"(?i)(?<![\w\\])(\")(\+?" + _NAME + r"\s*=)(?!\s*\\?[\"'])((?:\\.|[^\"\\\n])*)(?:\"" + _SEG + r"*|$)", re.M), None),
+    (re.compile(r"(?i)(\\\")(\+?" + _NAME + r"\s*=)(?!\s*\\?[\"'])((?:(?!\\\")[^\n])*)(?:\\\"|$)", re.M), None),
     # Quoted values are masked through their closing quote (or the end of the line, if the
     # quote is never closed), so spaces, commas and semicolons inside them cannot leak the
     # rest. Escaped quotes (\" inside serialized JSON) first, then "..." and '...'.
+    (re.compile(r"(?i)(" + _KEY + _Q + r"\s*[=:]\s*\\\\\\\")(?:(?!\\\\\\\")[^\n]){6,}"), r"\1" + MASK),  # escaped twice
     (re.compile(r"(?i)(" + _KEY + _Q + r"\s*[=:]\s*\\\")(?:(?!\\\")[^\n]){6,}"), r"\1" + MASK),
     (re.compile(r"(?i)(" + _KEY + _Q + r"\s*[=:]\s*\")(?:\\.|[^\"\\\n]){6,}"), r"\1" + MASK),
     (re.compile(r"(?i)(" + _KEY + _Q + r"\s*[=:]\s*')[^'\n]{6,}"), r"\1" + MASK),
@@ -75,9 +96,12 @@ def _mask_wrapped(m: re.Match[str]) -> str:
     """'KEY=value' inside quotes: keep the quote and the key, mask the value."""
     quote, key, value = m.group(1), m.group(2), m.group(0)[len(m.group(1)) + len(m.group(2)):]
     inner = value[: -len(quote)] if value.endswith(quote) else value
-    if len(inner.strip("'\"\\ \t")) < MIN_VALUE:
-        return m.group(0)
+    if len(inner.strip("'\"\\ \t")) < MIN_VALUE or _MASKED_LINE.fullmatch(inner):
+        return m.group(0)  # (or already masked up to a final serialized line break: "TOKEN=x\n")
     return quote + key + MASK + quote
+
+
+_MASKED_LINE = re.compile(re.escape(MASK) + r"(?:\\r)?(?:\\n)?")
 
 
 def _mask_unquoted(m: re.Match[str]) -> str:
@@ -86,9 +110,196 @@ def _mask_unquoted(m: re.Match[str]) -> str:
     return m.group(1) + MASK
 
 
+# A line that is nothing but one credential assignment, as in a .env / config file or a diff
+# of one: "DB_PASSWORD=R9v;Lemon7!xQ", "+DB_PASSWORD=R9v,Lemon7!xQ", "export API_TOKEN=a;b",
+# "  password: a;b" (an optional diff/list marker "+" / "-", indentation and "export ", then
+# KEY=VALUE or KEY: VALUE with an unquoted value without blanks, then optionally a " # comment").
+# The whole value is masked: a config value runs to the end of the line, and the shell reading
+# (where ";" ends a command) would leak the rest. A line whose value has blanks after the
+# separator ("DB_PASSWORD=secret123; make test", "password=optional, token=...") is not such a
+# line and keeps the shell / text rules.
+#
+# Serialized text (a JSON string shown raw: "A=1\nDB_PASSWORD=a;b\nB=2") delimits its lines by a
+# literal "\n". That reading applies only to a line that itself starts after a literal "\n": its
+# value then ends at a literal "\n" / "\r" that starts what looks like another line (another
+# "KEY=" / "KEY:", a comment, a blank line, the end of the text or the string's closing quote),
+# and an escaped backslash ("\\") is part of it. Any other literal "\n" stays in the value
+# (A=1\nDB_PASSWORD=abcdef\new-strong-password masks "abcdef\new-strong-password"), unless the
+# value can only end there (A=1\nDB_PASSWORD=a;b\nnext line: "a;b"); a blank also ends it. A line at the
+# start of a real line is plain config text, whose value runs to the end of the line,
+# backslashes included (DB_PASSWORD=abcdef\new-strong-password is one value). A line right after
+# an opening double or single quote ("export DB_PASSWORD=a;b" in code, a JSON string, or a shell
+# command; 'password: a;b' in a Python list, unless more of a shell word is glued to the closing
+# single quote: 'DB_PASSWORD=abc'"'"' def' is shell concatenation, left to the shell pass) is
+# masked only when its value runs to the closing quote (or a final "\n" before it), literal "\n" / "\r" included:
+# "DB_PASSWORD=abcdef\new-strong-password" is a shell or raw-string value just as well as a
+# serialized one, and keeping what follows the "\n" would leak it.
+_CONFIG_KEY = r"[ \t]*(?:[+-][ \t]*)?(?:export[ \t]+)?" + _NAME + r"[ \t]*[=:][ \t]*"
+# (at the start of a real line the key may be quoted, as in YAML: "password": apple;pie)
+_CONFIG_KEY_Q = (r"[ \t]*(?:[+-][ \t]*)?(?:export[ \t]+)?(?:\"" + _NAME + r"\"|'" + _NAME + r"'|" + _NAME + r")"
+                 r"[ \t]*[=:][ \t]*")
+_SERIALIZED_EOL = (r"\\[nr](?=\\[nr]|\"|\r?$|[ \t]*(?:[+-][ \t]*)?(?:export[ \t]+)?[A-Za-z_][\w.-]*[ \t]*[=:]"
+                   r"|[ \t]*[#;\[\]{}]|(?:EOF|EOT|END|[A-Z_]*_EOF)(?=\\[nr]|\"|\r?$))")  # (a heredoc end)
+_CONFIG_LINE = re.compile(
+    r"(?im)(^" + _CONFIG_KEY_Q + r")(?![\"'\[]|\\[\"'])([^\s\"'`]+)(?=(?:[ \t]+#[^\n]*)?[ \t]*\r?$)"
+    r"|((?<=\\n)" + _CONFIG_KEY + r")"
+    r"(?![\"'\[])((?:[^\s\"'`\\]|\\\\|(?!" + _SERIALIZED_EOL + r")\\[nr])+)"
+    r"(?=\s|\\[nr]|\"|$)"
+    r"|(?<=(\")|')(" + _CONFIG_KEY + r")(?![\"'\[])((?:[^\s\"'`\\]|\\[^\s\"'])+?)((?:\\r)?(?:\\n)?)"
+    r"(?=(?(5)\\?\"|\\?'(?![\w\"'\\])))")
+
+
+# The same continuation inside serialized text (a JSON string: "--password \\\n  VALUE"): an
+# escaped backslash directly followed by an escaped newline. A lone literal "\n" is not one.
+# Text serialized twice ("--password \\\\\\n  VALUE") is recognized too, and so is an indented
+# diff marker before the value. A quoted value (\"VALUE\", \\\"VALUE\\\" or 'VALUE') is masked
+# inside its quotes; see _quoted_end for where it ends. An unquoted value may contain escaped
+# backslashes (abc\\def).
+# The rest of a shell word, serialized: plain characters, escaped backslashes (not the start of
+# a serialized line break), and quotes glued to more of the word (abcdef\"Lemon7\" is the word
+# abcdef"Lemon7"); a quote followed by a blank or by JSON punctuation ends it.
+_GLUED = (r"(?:[^\s\"'`\\]|\\\\(?!\\[nr])|\\\\\\\\(?!\\\\[nr])"
+          r"|(?:\\{0,7}\"|')(?=[^\s\"'\\,;:)\]}]))+")
+_GLUED_RE = re.compile(_GLUED)
+# Blanks in serialized text: real ones or a serialized tab ("\t", "\\t" when serialized twice).
+_SBLANK = r"(?:[ \t]|\\{1,2}t)"
+# The flag and the serialized line break, then the next line's indentation and diff marker
+# (group "mk") with the blanks after it (group "gap").
+_ESCAPED_CONTINUATION = re.compile(
+    r"(?i)(?:^|(?<=[\s'\"(;&|]))(?:-{1,2}(?!-|no-)" + _NAME + r"|-{0,2}" + _NAME + r"[ \t]*=)[ \t]*"
+    r"(?:\\\\[ \t]*(?:\\r)?\\n|\\\\\\\\[ \t]*(?:\\\\r)?\\\\n)" + _SBLANK + r"*"
+    r"(?:(?P<mk>[+-])(?P<gap>" + _SBLANK + r"*))?")
+_ESCAPED_QUOTE_OPEN = re.compile(r"(\\(?:\\\\)?\"|')(?=[^\n])")
+# The start of the serialized line holding the flag, up to its diff marker: at the start of the
+# line, or after the opening quote of the string it is in ({"content":"  -docker login ...,
+# json.dumps('  -docker login ...).
+_LINE_MARKER = re.compile(r"(?:.*[\"'])?" + _SBLANK + r"*([+-])")
+# A short list ("token: one,two", "token: 1,2,3,4" in YAML or prose) under a bare "token" key:
+# not a credential value. Any other key names one (DB_PASSWORD, API_KEY, ACCESS_TOKEN,
+# client_secret, pwd, ...), and "apple;pie" or "12345,67890" there is a value that happens to
+# contain a separator.
+_SHORT_LIST = re.compile(r"(?:[a-z]{1,5}|[0-9]{1,5})(?:[,;](?:[a-z]{1,5}|[0-9]{1,5}))+[,;]?")
+# The bare key of a config line: its marker, indentation, "export", quotes and separator removed.
+_BARE_KEY = re.compile(r"[ \t]*(?:[+-][ \t]*)?(?:export[ \t]+)?[\"']?([^\"'=:\s]*)")
+# A literal that is no secret even with a trailing list separator ("token: false,").
+_LITERALS = frozenset(("true", "false", "null", "none", "nil"))
+
+
+def _mask_config(m: re.Match[str]) -> str:
+    """A config line's value masked whole. A line right after an opening quote loses a final
+    serialized line break as well ("DB_PASSWORD=abcdef\n" in a shell or code string: the "\n"
+    may as well be part of the password, and nothing readable follows it before the quote)."""
+    g = 1 if m.group(1) is not None else 3 if m.group(3) is not None else 6
+    key, value = m.group(g), m.group(g + 1)
+    yaml = key.rstrip().endswith(":")
+    bare = _BARE_KEY.match(key).group(1)
+    if yaml and (bare == "PASS" or bare.lower() == "token" and _SHORT_LIST.fullmatch(value)):
+        return m.group(0)  # (a test runner's "PASS: test-suite.sh")
+    if yaml and bare.lower() == "token" and value.rstrip(",;").lower() in _LITERALS:
+        return m.group(0)  # (only there: "DB_PASSWORD=false;" or "API_KEY: false," may be a value)
+    # Trailing list punctuation does not count under a bare "token" key ("token: abcde," reads as
+    # a list item); under any other key a trailing "," or ";" may be part of the value
+    # (DB_PASSWORD: abcde;, password: abcde,) and counts. In a KEY=VALUE line only a "," is dropped.
+    trail = ",;" if yaml and bare.lower() == "token" else "" if yaml else ","
+    return key + MASK if len(value.rstrip(trail)) >= MIN_VALUE else m.group(0)
+
+
+def _quoted_end(text: str, i: int, opener: str) -> int:
+    """Where the quoted continuation value starting at *i* ends (the index of its closing quote,
+    or the end of the line). Inside \\"...\\" (a double-quoted shell word serialized once) or
+    \\\\\\"...\\\\\\" (twice), the run of backslashes before a quote is unescaped once per
+    serialization level: an odd number of shell backslashes left is a quote escaped for the
+    shell, which does not close the value (\\"abcdef\\\\\\"Lemon7\\" is one value); an even
+    number (zero, or an escaped backslash: \\"abcdef\\\\\\\\\\" ) is the closing quote."""
+    n = len(text)
+    if opener == "'":
+        j = text.find("'", i)
+        nl = text.find("\n", i)
+        return n if j < 0 and nl < 0 else nl if j < 0 or (0 <= nl < j) else j
+    level = 1 if opener == '\\"' else 2  # how many times the text was serialized
+    while i < n and text[i] != "\n":
+        if text[i] == "\\":
+            r = i
+            while r < n and text[r] == "\\":
+                r += 1
+            if r < n and text[r] == '"':
+                d = r - i  # unescape the run of backslashes before the quote *level* times
+                for _ in range(level):
+                    d = (d - 1) // 2 if d % 2 else -1
+                if d < 0 or d % 2 == 0:  # the closing quote, after d/2 literal backslashes
+                    return max(i, r + 1 - len(opener))
+                i = r + 1  # an escaped interior quote
+            else:
+                i = r + 1 if r < n and text[r] != "\n" else r
+        elif text[i] == '"':
+            return i
+        else:
+            i += 1
+    return i
+
+
+def _same_marker(text: str, flag: int, marker: str) -> bool:
+    """Whether the serialized line holding the flag at *flag* starts with the diff marker
+    *marker* (so that a marker glued to the next line's value is one: +docker login --password
+    \\\n+VALUE, -docker ... \\\n-VALUE)."""
+    lit = text.rfind("\\n", 0, flag)
+    start = max(text.rfind("\n", 0, flag) + 1, lit + 2 if lit >= 0 else 0)
+    lm = _LINE_MARKER.match(text, start, flag)
+    return bool(lm) and lm.group(1) == marker
+
+
+_LONG_OPTION = re.compile(r"--[A-Za-z][\w-]*(?![^\s\\\"'])")
+
+
+def _mask_escaped_continuations(text: str) -> str:
+    out: list[str] = []
+    last = 0
+    for m in _ESCAPED_CONTINUATION.finditer(text):
+        if m.start() < last:
+            continue
+        p = m.end()
+        # a diff marker glued to the value: consumed only when the flag's line has the same one
+        glued_mk = bool(m.group("mk")) and not m.group("gap")
+        if glued_mk and not _same_marker(text, m.start(), m.group("mk")):
+            p, glued_mk = m.start("mk"), False  # not a diff marker: "-" / "+" starts the word (--other, +abc)
+        q = _ESCAPED_QUOTE_OPEN.match(text, p)
+        if q:
+            opener = q.group(1)
+            v0 = q.end()
+            v1 = _quoted_end(text, v0, opener)
+            value = text[v0:v1]
+            glued = _GLUED_RE.match(text, v1 + len(opener)) if text.startswith(opener, v1) else None
+            size = len(value.replace("\\", "").strip())
+            if glued:  # more of the same shell word after the closing quote ("abcdef"Lemon7)
+                if value == value.strip():  # the whole word counts ("abc"Lemon7; not ' + ' in code)
+                    size += len(re.sub(r"[\\\"']", "", glued.group()))
+                v1 = glued.end()
+            if size >= MIN_VALUE:
+                out.append(text[last:v0])
+                out.append(MASK)
+                last = v1
+        elif p < len(text) and (text[p] not in "-[\\'\"" or glued_mk and text[p] in "-["
+                                and not _LONG_OPTION.match(text, p - 1)):
+            # (after a glued diff marker a value may start with "-" or "[": +-Lemon7, +[Lemon7];
+            # not a long option: -docker ... \\\n  --other-flag)
+            g = _GLUED_RE.match(text, p)
+            if g and g.group() == MASK:
+                continue  # already masked: exactly "[REDACTED]" ("[REDACTED]-Lemon7" is not, and is masked whole)
+            if g and len(g.group().replace("\\\\", "\\")) >= MIN_VALUE:
+                out.append(text[last:p])
+                out.append(MASK)
+                last = g.end()
+    out.append(text[last:])
+    return "".join(out)
+
+
 def redact(text: str) -> str:
-    """*text* with common secrets masked: first shell words that are credential assignments
-    (or follow a credential flag) are masked whole, then the text-level patterns run."""
+    """*text* with common secrets masked: first whole-line config assignments, then shell words
+    that are credential assignments (or follow a credential flag) are masked whole, then the
+    text-level patterns run."""
+    if _HAS_KEY.search(text):
+        text = _CONFIG_LINE.sub(_mask_config, text)
+        text = _mask_escaped_continuations(text)
     text = _redact_shell(text)
     for pattern, repl in _PATTERNS:
         text = pattern.sub(_mask_wrapped if repl is None else _mask_unquoted if repl == 0 else repl, text)
@@ -108,7 +319,8 @@ def redact(text: str) -> str:
 # quotes (a command shown as a Python repr) are also read one escaping level down.
 
 _SEPARATORS = frozenset(" \t\r\f\v;&|<>()`")
-_WORD_ASSIGN = re.compile(r"(?i)-{0,2}" + _NAME + r"\s*=")
+# (a leading "+" or "-" is also a diff marker: +DB_PASSWORD=abc,def in a diff shown inline)
+_WORD_ASSIGN = re.compile(r"(?i)\+?-{0,2}" + _NAME + r"\s*=")
 _TRAILING_PUNCT = frozenset(",]})")
 _QUOTES = ("'", '"')
 _OPENER = {"]": "[", "}": "{", ")": "("}
@@ -238,14 +450,65 @@ def _shell_spans(text: str, depth: int = 0) -> list[tuple[int, int]]:
     """Source spans of *text* whose characters are credential values in shell words."""
     spans: list[tuple[int, int]] = []
     base = 0
+    carry = False  # the previous line ended with a credential flag and a continuation backslash
+    marker = ""  # the diff marker ("+" / "-") the continued line started with, if any
     for line in text.split("\n"):
-        if _SENSITIVE_KEY.search(line):
+        if carry:
+            # in a diff (+docker login --password \ / +  VALUE) the next line has the same marker,
+            # possibly indented (an indented patch or quoted diagnostic output)
+            mm = _DIFF_MARKER.match(line)
+            skip = mm.end() if marker and mm and mm.group(1) == marker else 0
+            if not line[skip:].strip(" \t\r\\"):  # a blank or "\" only line continues the continuation
+                carry = bool(_CONTINUATION.search(line))
+            else:
+                words = _scan_words(line[skip:], base + skip)
+                span = _flag_value_span(text, words[0]) if words else None
+                if span:
+                    spans.append(span)
+                carry = False
+        if _HAS_KEY.search(line):
             found = _line_spans(text, line, base, depth)
             if depth < _MAX_DEPTH and ("\\'" in line or '\\"' in line):
                 found = _unescaped_spans(line, base, depth, found)
             spans.extend(found)
+            if not carry and _CONTINUED_FLAG.search(line):
+                mm = _DIFF_MARKER.match(line)
+                carry, marker = True, mm.group(1) if mm else ""
         base += len(line) + 1
     return spans
+
+
+# A line continued with a backslash (bash removes "\<newline>"; trailing blanks after the
+# backslash and a CR from CRLF are tolerated) whose last word is a credential flag or an
+# assignment with nothing after "=" ("docker login --password \", "export DB_PASSWORD=\"):
+# the first word of the next line is the value. Only a real newline continues a line; a
+# literal "\n" inside serialized text is part of one line. The flag may be inside a quoted
+# script (bash -lc 'login --password \ ...').
+_DIFF_MARKER = re.compile(r"[ \t]*([+-])")
+_CONTINUATION = re.compile(r"(?<!\\)(?:\\\\)*\\[ \t]*\r?$")
+_CONTINUED_FLAG = re.compile(
+    r"(?i)(?:^|(?<=[\s'\"(;&|]))(?:-{1,2}(?!-|no-)" + _NAME + r"|-{0,2}" + _NAME + r"[ \t]*=)[ \t]*\\[ \t]*\r?$")
+
+
+# A serialized line break with the next line's indentation and diff marker (\\\n  +\t).
+_SERIALIZED_BREAK = re.compile(r"\\+(?:\\+r)?\\+n(?:[ \t+-]|\\+t)*")
+
+
+def _flag_value_span(text: str, w: _Word) -> tuple[int, int] | None:
+    """The span to mask for word *w* following a credential flag (--password VALUE), or None for
+    a word that is no value: an operator follows the flag, another option, a value already
+    masked, or a short prose placeholder ("--api-key VALUE," keeps: punctuation not counted)."""
+    word = "".join(w.chars)
+    if w.after_sep or len(word.strip().rstrip(",.:")) < MIN_VALUE or word.startswith(("-", MASK)):
+        return None
+    brk = _SERIALIZED_BREAK.match(text, w.start, w.end)
+    if brk and text.startswith(MASK, brk.end()):
+        return None  # a serialized continuation whose value is already masked (\\\n-[REDACTED])
+    q = w.quote[0] if w.quote else ""
+    s, e = w.start, w.end
+    if q and text[s] == q and w.unclosed < 0 and e - 1 > s and text[e - 1] == q:
+        s, e = s + 1, e - 1
+    return s, e
 
 
 # --- backslash-escaped quotes (a command shown as a Python repr or string literal)
@@ -317,7 +580,7 @@ def _unescaped_spans(line: str, base: int, depth: int, raw: list[tuple[int, int]
     literal: list[tuple[int, int, list[tuple[int, int]]]] = []
     for a, b in regions + ([(0, len(line))] if outside else []):
         u, starts, ends = _unescape(line, a, b)
-        if not _SENSITIVE_KEY.search(u):
+        if not _HAS_KEY.search(u):
             continue
         mapped = [(base + starts[s], base + ends[e - 1]) for s, e in _shell_spans(u, depth + 1) if e > s]
         found.extend(mapped)
@@ -331,7 +594,7 @@ def _unescaped_spans(line: str, base: int, depth: int, raw: list[tuple[int, int]
 
 
 # A quote at a word boundary in the source that opens a credential assignment ('DB_PASSWORD=...).
-_QUOTED_ASSIGN = re.compile(r"(?i)(?<=[ \t])[\"'](?=-{0,2}" + _NAME + r"\s*=)")
+_QUOTED_ASSIGN = re.compile(r"(?i)(?<=[ \t])[\"'](?=\+?-{0,2}" + _NAME + r"\s*=)")
 
 
 def _line_spans(text: str, line: str, base: int, depth: int) -> list[tuple[int, int]]:
@@ -347,33 +610,35 @@ def _line_spans(text: str, line: str, base: int, depth: int) -> list[tuple[int, 
         if m.start() not in starts and not any(base + m.start() in w.pos for w in words):
             p = m.start()
             return _line_spans(text, line[:p], base, depth) + _line_spans(text, line[p:], base + p, depth)
-    mask_next = False
+    mask_next = broken = False
     for w in words:
         word = "".join(w.chars)
-        # (prose placeholders such as "--api-key VALUE," stay: punctuation is not counted)
-        if mask_next and not w.after_sep and len(word.strip().rstrip(",.:")) >= MIN_VALUE \
-                and not word.startswith(("-", MASK)):
-            q = w.quote[0] if w.quote else ""
-            s, e = w.start, w.end
-            if q and text[s] == q and w.unclosed < 0 and e - 1 > s and text[e - 1] == q:
-                s, e = s + 1, e - 1
-            spans.append((s, e))
-            mask_next = False
-            continue
-        mask_next = bool(_ARG_FLAG.fullmatch(word))
+        if mask_next:
+            # a continuation shown on one line ("--password \ ⏎   VALUE", "--password \  VALUE"):
+            # the backslash-escaped blank or the line-break mark is not the value, nor a diff
+            # marker after the line-break mark ("+docker login --password \ ⏎ +  VALUE")
+            if not word.replace("\u23ce", "").strip() or (broken and word in ("+", "-")):
+                broken = broken or "\u23ce" in word
+                continue
+            span = _flag_value_span(text, w)
+            if span:
+                spans.append(span)
+                mask_next = False
+                continue
+        mask_next, broken = bool(_ARG_FLAG.fullmatch(word)), False
         m = _WORD_ASSIGN.match(word)
         # A value that is itself a quoted string inside a quoted string (password=\"x\" y in
         # serialized JSON or code, possibly escaped twice) is left to the text patterns' quoted-value rules; one that
         # starts with the mask was already handled (redaction runs more than once).
-        value = word[m.end():] if m else ""
-        if m and len(value.strip()) >= MIN_VALUE and value[0] not in "\"'\\" and not value.startswith(MASK):
+        value = word[m.end():].lstrip() if m else ""
+        if m and len(value) >= MIN_VALUE and value[0] not in "\"'\\" and not value.startswith(MASK):
             span = _value_span(text, w, m.end())
             if span:
                 spans.append(span)
                 continue
         # (not an assignment whose value is backslash-escaped text: decoding that again as a
         # script would merge words, e.g. password=\\"abc\\" x in code that builds JSON)
-        if depth < _MAX_DEPTH and any(q for q in w.quote) and _SENSITIVE_KEY.search(word) \
+        if depth < _MAX_DEPTH and any(q for q in w.quote) and _HAS_KEY.search(word) \
                 and not (m and value.startswith("\\")):
             # quoted shell text inside the word (bash -lc '...', "$(...)"): scan it as a script
             for a, b in _shell_spans(word, depth + 1):
@@ -388,7 +653,7 @@ def _line_spans(text: str, line: str, base: int, depth: int) -> list[tuple[int, 
 
 
 def _redact_shell(text: str) -> str:
-    if not _SENSITIVE_KEY.search(text):
+    if not _HAS_KEY.search(text):
         return text
     try:
         spans = sorted(set(_shell_spans(text)))
