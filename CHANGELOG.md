@@ -85,36 +85,44 @@
   makes a quoted assignment swallow the rest of the line.
 - `--redact` masks the whole value of a line that is only a credential assignment, as in a
   `.env` / config file or a diff of one, commas and semicolons included: `DB_PASSWORD=apple;pie`,
-  `+DB_PASSWORD=one,two`, `export API_TOKEN=apple;pie`, `  password: apple;pie`, also when the line is a quoted
-  string in code (shell commands with a blank after `;`, such as `DB_PASSWORD=x; make test`, keep
-  `; make test`; a short list under a bare `token` key, such as `token: one,two`, and a literal
-  there such as `token: false,` are kept; under any other key a literal followed by a separator,
-  such as `DB_PASSWORD=false;`, `DB_PASSWORD = false,`, `password: true,` or `API_KEY: true;`,
-  is masked, except `none` / `nil` with a single separator in a `key:` line, such as
-  `password: none,`, and Python's `password=None,`, which stay readable). The first word of a YAML value that goes on after a blank is masked when it holds
-  a separator (`password: apple;pie more`; a literal such as `true,` stays
-  readable when more text follows it). Password aliases count as credential keys: `pwd`, `pass`,
-  `passphrase`, `passcode`, `credentials`, also with a prefix (`mysql_pwd`, `DB_PASS`) or as a
-  quoted YAML key (`"password": apple;pie`, also inside a quoted string), and so do `signing_key` and
-  `session_key`; ordinary words (`passport`, `bypass`, `PWD=/path`, `PASS: test-name`) are not,
-  but `pass: "value"` at the start of a line (unless the value
-  holds an escaped quote) and `PASS: a;b` (with a separator, e.g. `PASS: apple;pie`) are. A value on the line after
-  a credential flag or an empty assignment continued with a backslash
-  (`docker login --password \` / `  VALUE`, also with trailing blanks, CRLF, or escaped inside
-  serialized JSON) is masked too, including quoted values (also with an escaped quote inside)
-  and added or removed diff lines (also indented, tab-indented, or with the marker glued to the
-  value, even when the value starts with `-`, `[`, a quoted piece or an earlier `[REDACTED]`
-  with more of the value attached). In serialized text (once or twice serialized) the shell word is usually masked through
-  escaped blanks, JSON unicode escapes and glued quoted pieces with blanks inside (`prefix\ x`,
-  `prefix"a b"`), also when the quoted piece starts with a blank, comma or semicolon
-  (`prefix" a"`, `prefix",a"`, `prefix' a'`); some adjacent forms still leak (a quoted
-  piece that is empty or only blanks or punctuation, a single-quoted piece starting with a
-  backslash or double quote; see the README Limitations); a quote followed by a
-  list separator with no word before the next quote (`abcdef', 'next'`) or by the end of the
-  string still ends the value; after a diff marker and a blank a value may also start with `-` or `[`, and a
-  mixed-case word such as `--Lemon7xQ` is not taken for an option. Literal backslashes in plain config values
-  and in quoted assignments (`"DB_PASSWORD=abc\new-pass"`) stay part of the masked value. Credential key
-  matching no longer slows down quadratically on long unbroken strings.
+  `+DB_PASSWORD=one,two`, `export API_TOKEN=apple;pie`, `  password: apple;pie`, also when the
+  line is a quoted string in code. On such a line a value with a comma or semicolon between two
+  other characters is masked from 3 characters on (`+DB_PASSWORD=a;b`, `password: a;b`,
+  `"password": a;b`); other values still need 6. Shell commands with a blank after `;`, such as
+  `DB_PASSWORD=x; make test`, keep `; make test`; a short list under a bare `token` key, such as
+  `token: one,two` or `token: a,b`, and a literal there such as `token: false,` are kept. Under any
+  other key a literal followed by a separator, such as `DB_PASSWORD=false;`,
+  `DB_PASSWORD = false,`, `password: true,`, `API_KEY: true;` or `password: true, extra`, is
+  masked, except `none` / `nil` with a single separator in a `key:` line, such as `password: none,`, and Python's
+  `password=None,`, which stay readable; a literal alone (`DB_PASSWORD=false`, `password: true`)
+  stays readable too. The first word of a YAML value that goes on after a blank is masked when
+  it holds a separator (`password: apple;pie more`, `password: a;b more`). Password aliases
+  count as credential keys: `pwd`, `pass`, `passphrase`, `passcode`, `credentials`, also with a
+  prefix (`mysql_pwd`, `DB_PASS`) or as a quoted YAML key (`"password": apple;pie`, also inside
+  a quoted string), and so do `signing_key` and `session_key`; ordinary words (`passport`,
+  `bypass`, `PWD=/path`, `PASS: test-name`, `PASS: "suite one"`) are not, but `pass: "value"` at
+  the start of a line (also with an escaped quote inside: `pass: "abcdef\"more"`), `PASS: a;b`
+  (with a separator) and `PASS: "value"` (quoted, without blanks) are. Inside serialized JSON a
+  quote escaped for the shell inside a quoted value (`password: \"abcdef\\\"more\"`, once or
+  twice serialized) no longer ends the value. A value on the line after a credential flag or an
+  empty assignment continued with a backslash (`docker login --password \` / `  VALUE`, also
+  with trailing blanks, CRLF, or escaped inside serialized JSON) is masked too, including quoted
+  values (also with an escaped quote inside), values starting with an escaped backslash in
+  serialized text, and added or removed diff lines (also indented, tab-indented, or with the
+  marker glued to the value, even when the value starts with `-`, `[`, a quoted piece or an
+  earlier `[REDACTED]` with more of the value attached). In serialized text (once or twice
+  serialized) the value is decoded and read as one shell word: escaped blanks, JSON unicode
+  escapes and every glued quoted piece are part of it, whatever the piece holds (`prefix\ x`,
+  `prefix"a b"`, `prefix" a"`, `prefix",a"`, `prefix''x`, `prefix" "x`, `prefix" !!!"`,
+  `prefix'\x'`, `prefix'"x"'`). The word still ends where code around the text takes over: at a
+  quote followed by a blank or by the end of the string, at a quoted piece holding only list or
+  operator punctuation between two strings (`abcdef', 'next'`, `abc' + 'def'`, `abc' -> 'def'`),
+  and at a blank-only single-quoted piece when a single quote was already open before the flag
+  (two quoted shell arguments). After a diff marker and a blank a value may also start with `-`
+  or `[`, and a mixed-case word such as `--Lemon7xQ` is not taken for an option. Literal
+  backslashes in plain config values and in quoted assignments (`"DB_PASSWORD=abc\new-pass"`)
+  stay part of the masked value. Credential key matching no longer slows down quadratically on
+  long unbroken strings.
 - The output writer opens and validates the destination directory once per run (the opened
   directory must be the one the path resolves to and, for hooks, inside the repository) and
   performs every later step through that descriptor (POSIX): target checks, the lock, the
