@@ -201,10 +201,11 @@ class _Serialized:
     at every level is decoded as _RAW_QUOTE. Decoding stops at a real line break. Characters are
     decoded on demand, so a scan that stops early stays cheap."""
 
-    def __init__(self, text: str, start: int, level: int) -> None:
+    def __init__(self, text: str, start: int, level: int, keep_breaks: bool = False) -> None:
         self.chars: list[str] = []
         self.ends: list[int] = []
-        self._it = self._decode(self._raw(text, start), level)
+        self.text, self.level = text, level
+        self._it = self._decode(self._raw(text, start), level, keep_breaks)
 
     @staticmethod
     def _raw(text: str, start: int):  # type: ignore[no-untyped-def]
@@ -212,11 +213,13 @@ class _Serialized:
             yield text[k], k + 1
 
     @classmethod
-    def _decode(cls, src, level: int):  # type: ignore[no-untyped-def]
+    def _decode(cls, src, level: int, keep_breaks: bool = False):  # type: ignore[no-untyped-def]
+        # (with *keep_breaks* only a real line break stops decoding, not a serialized one decoded
+        # by an inner level: text serialized twice holding "\\\\n" goes on)
         if level > 1:
-            src = cls._decode(src, level - 1)
+            src = cls._decode(src, level - 1, keep_breaks)
         for c, e in src:
-            if c == "\n":
+            if c == "\n" and (level == 1 or not keep_breaks):
                 return
             if c == '"':
                 c = _RAW_QUOTE
@@ -269,7 +272,9 @@ def _serialized_word(text: str, p: int, level: int, open_sq: bool = False) -> tu
         when it is followed by one, by a quote or by a backslash (abcdef"), '{...'; abc"' if);
       - a quoted piece that opens with a blank or list punctuation and holds nothing but blanks
         and list / operator punctuation is the gap between two strings in code, not part of the
-        word (abcdef', 'next'; abc' + 'def; abcdef"), ("; abc' -> 'def);
+        word (abcdef', 'next'; abc' + 'def; abcdef"), ("; abc' -> 'def), when the same quote
+        comes again later in the string the text is in (the end of the next string in code);
+        without one it is a quoted piece of the shell word (prefix','Lemon7 db; prefix' + 'x y);
       - with *open_sq* (a single quote left open before the flag on its line), a single-quoted
         piece holding only blanks is the gap between two quoted shell arguments
         ('export DB_PASSWORD=\\\\\\n  abcdefgh' 'next argument').
@@ -303,7 +308,11 @@ def _serialized_word(text: str, p: int, level: int, open_sq: bool = False) -> tu
                 j += 2 if c != "'" and cj == "\\" and s.get(j + 1) not in (None, "\r", "\n") else 1
             closed = s.get(j) in close
             inner = "".join(s.chars[k + 1:j])
-            if lead and (not closed or _CODE_GAP.fullmatch(inner) or open_sq and c == "'" and not inner.strip(" \t")):
+            # (a piece opening with other operator punctuation may be such a gap too: abcdef': 'next')
+            gap = (lead or nxt in _GAP_START) and closed and bool(_CODE_GAP.fullmatch(inner)) \
+                and (_string_follows(s, j + 1, c, " " in inner or "\t" in inner)
+                     or _assign_follows(s, j + 1))
+            if gap or lead and (not closed or open_sq and c == "'" and not inner.strip(" \t")):
                 break  # (a closing quote: abcdef' db, abcdef', 'next', abcdefgh"})
             if closed:  # a closed quoted piece: its contents are part of the word
                 count += j - k - 1
@@ -315,18 +324,106 @@ def _serialized_word(text: str, p: int, level: int, open_sq: bool = False) -> tu
     return (s.ends[k - 1], count) if k else None
 
 
+def _string_follows(s: _Serialized, j: int, quote: str, spaced: bool = False) -> bool:
+    """Whether a string in code plausibly starts at index *j* of *s*, after a gap between two
+    strings (abcdef', 'next'; abc': 'value'; ['abc','def']): the next *quote* on the same decoded
+    line closes it. That quote must end a string: not be glued to a word (don't, 'ok', 'z'), and
+    after a gap without blanks (',') be followed by list punctuation or the end of the string the
+    text is in, a blank only after a gap with blanks (abc', 'next' and). A string holding a
+    comment or another command (Lemon7 db # it, Lemon7 db && echo) is no next string. A shell
+    word glued to a quoted piece (prefix','Lemon7!xQ db # don't) has no such quote."""
+    if not j or s.get(j - 1) is None:
+        return False
+    k = s.ends[j - 1]
+    t = _Serialized(s.text, k, s.level, keep_breaks=True)
+    i = 0
+    while True:
+        c = t.get(i)
+        if c is None or c in "\r\n" or c == _RAW_QUOTE and quote != _RAW_QUOTE:
+            return False
+        if c == quote:
+            break
+        i += 1
+    inner = "".join(t.chars[:i])
+    if " #" in inner or "\t#" in inner or "&&" in inner or "||" in inner:
+        return False
+    d = t.get(i + 1)
+    if d is None or d in "\r\n" or d == _RAW_QUOTE or d in ",;:)]}*+%.=[|&<>/-":
+        return True
+    return spaced and d in " \t"
+
+
+def _assign_follows(s: _Serialized, j: int) -> bool:
+    """Whether a credential assignment starts at index *j* of *s* ('abcdef','+API_KEY=abc' in code):
+    the next item, masked on its own, rather than more of the same word."""
+    head = []
+    for i in range(j, j + 80):
+        c = s.get(i)
+        if c is None:
+            break
+        head.append(c)
+    return bool(_WORD_ASSIGN.match("".join(head)))
+
+
 # What lies between two quoted strings in code ("', '", "' + '", "'), ('", "': '", "' || '",
 # "' -> '", "' => '", "' . '"): blanks and list or string-operator punctuation, at least one of
 # them. A blank-only or empty piece is shell quoting (prefix" "Lemon7, prefix''Lemon7).
+_GAP_START = frozenset(":+([{=|&<>.-")
 _CODE_GAP = re.compile(r"[ \t]*[,;:+)\]}([{=|&<>.-]+(?:[ \t]+[,;:+)\]}([{=|&<>.-]+)*[ \t]*")
 
 
-def _open_single_quote(text: str, flag: int) -> bool:
-    """Whether a single quote is left open before *flag* on its serialized line (an odd number of
-    them since the last real or serialized line break)."""
-    lit = text.rfind("\\n", 0, flag)
-    start = max(text.rfind("\n", 0, flag) + 1, lit + 2 if lit >= 0 else 0)
-    return text.count("'", start, flag) % 2 == 1
+_LITERAL_BREAK = re.compile(r"(\\+)n")
+
+
+def _line_start(text: str, flag: int, level: int) -> int:
+    """Where the serialized line holding *flag* starts: after the last real line break or literal
+    line break before it ("\\n" serialized once, "\\\\n" twice). An escaped backslash before an
+    "n" ("printf '%s\\\\n'" serialized once) is no line break."""
+    start = text.rfind("\n", 0, flag) + 1
+    for b in _LITERAL_BREAK.finditer(text, start, flag):
+        run = len(b.group(1))
+        if run % 2 or level == 2 and run % 4 == 2:
+            start = b.end()
+    return start
+
+
+def _apostrophe(nxt: str | None) -> bool:
+    """Whether a single quote after a letter or digit, followed by *nxt*, is an apostrophe in
+    prose rather than an opening quote: between two letters (it's, don't) or a trailing
+    possessive followed by a blank or the end of the text (users' docker ...)."""
+    return nxt is None or nxt.isalnum() or nxt in " \t\r\n" or nxt == _RAW_QUOTE
+
+
+def _open_single_quote(text: str, flag: int, level: int) -> bool:
+    """Whether a single quote is left open before *flag* on its serialized line (since the last
+    real or serialized line break), read with shell quoting on the decoded text: an apostrophe
+    inside a double-quoted string (echo "don't") or between two letters in prose (it's) opens
+    nothing, and an unescaped double quote (the start of the string the text is in) resets."""
+    start = _line_start(text, flag, level)
+    s = _Serialized(text, start, level)
+    state, k = "", 0
+    while True:
+        c = s.get(k)
+        if c is None:
+            if not s.ends or s.ends[-1] < flag - 1:
+                return text.count("'", start, flag) % 2 == 1  # (not serialized text: count them)
+            break
+        if s.ends[k] > flag:
+            break
+        if c == _RAW_QUOTE:
+            state = ""
+        elif state == "'":
+            state = "" if c == "'" else state
+        elif c == "\\":
+            k += 1
+        elif state == '"':
+            state = "" if c == '"' else state
+        elif c == '"':
+            state = c
+        elif c == "'" and not (k and s.chars[k - 1].isalnum() and _apostrophe(s.get(k + 1))):
+            state = c
+        k += 1
+    return state == "'"
 
 
 # Blanks in serialized text: real ones or a serialized tab ("\t", "\\t" when serialized twice).
@@ -420,12 +517,11 @@ def _quoted_end(text: str, i: int, opener: str) -> int:
     return i
 
 
-def _same_marker(text: str, flag: int, marker: str) -> bool:
+def _same_marker(text: str, flag: int, marker: str, level: int) -> bool:
     """Whether the serialized line holding the flag at *flag* starts with the diff marker
     *marker* (so that a marker glued to the next line's value is one: +docker login --password
     \\\n+VALUE, -docker ... \\\n-VALUE)."""
-    lit = text.rfind("\\n", 0, flag)
-    start = max(text.rfind("\n", 0, flag) + 1, lit + 2 if lit >= 0 else 0)
+    start = _line_start(text, flag, level)
     lm = _LINE_MARKER.match(text, start, flag)
     return bool(lm) and lm.group(1) == marker
 
@@ -436,9 +532,6 @@ _LONG_OPTION = re.compile(r"--[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)*(?![^\s\\\"'=])")
 _OPTION = re.compile(r"-{1,2}[a-z][a-z0-9]*(?:[-_.][a-z0-9]+)*(?![^\s\\\"'=])")
 
 
-# A serialized value starting with an escaped backslash (\\\\lemon7xq: the shell word \\lemon7xq once
-# decoded), serialized once or twice: not a line break or another escape sequence.
-_ESCAPED_START = re.compile(r"(?:\\\\){2}(?:(?:\\\\){2})?(?=[^\\\s\"'])")
 
 
 def _mask_escaped_continuations(text: str) -> str:
@@ -449,10 +542,10 @@ def _mask_escaped_continuations(text: str) -> str:
             continue
         p = m.end()
         level = 2 if m.group("l2") else 1  # how many times the text was serialized
-        sq = _open_single_quote(text, m.start())
+        sq = _open_single_quote(text, m.start(), level)
         # a diff marker glued to the value: consumed only when the flag's line has the same one
         glued_mk = bool(m.group("mk")) and not m.group("gap")
-        if glued_mk and not _same_marker(text, m.start(), m.group("mk")):
+        if glued_mk and not _same_marker(text, m.start(), m.group("mk"), level):
             p, glued_mk = m.start("mk"), False  # not a diff marker: "-" / "+" starts the word (--other, +abc)
         q = _ESCAPED_QUOTE_OPEN.match(text, p)
         if q:
@@ -464,18 +557,31 @@ def _mask_escaped_continuations(text: str) -> str:
                 continue  # masked already, with the quoted piece glued to it ("abc "Lemon7 db -> "[REDACTED] db)
             glued = _serialized_word(text, v1 + len(opener), level, sq) if text.startswith(opener, v1) else None
             size = len(value.replace("\\", "").strip())
-            if glued:  # more of the same shell word after the closing quote ("abcdef"Lemon7)
-                if value[:1] not in " \t":  # the whole word counts ("abc "Lemon7; not ' + ' in code)
+            if glued:  # more of the same shell word after the closing quote ("abcdef"Lemon7, ''Lemon7)
+                # the whole word counts ("abc "Lemon7, " "Lemon7, ' x'Lemon7); not ' + ' between two
+                # strings in code, nor a blank between two quoted arguments
+                code = value[:1] in (" ", "\t") and (
+                    _CODE_GAP.fullmatch(value) and _string_follows(_Serialized(text, v1, level), 1, opener[-1], True)
+                    or sq and opener == "'" and not value.strip(" \t"))
+                if not code:
                     size = len(value.replace("\\", "")) + glued[1]
                 v1 = glued[0]
             if size >= MIN_VALUE:
-                out.append(text[last:v0])
+                # (with more of the word glued to the closing quote, the opening quote goes too:
+                # a lone quote before the mask would read as one left open, ''Lemon7 db -> [REDACTED] db)
+                out.append(text[last:q.start() if glued else v0])
                 out.append(MASK)
                 last = v1
-        elif p < len(text) and (text[p] not in "-[\\'\"" or text.startswith(MASK, p) or _ESCAPED_START.match(text, p)
+        elif p < len(text) and (text[p] not in "-[\\'\"" or text.startswith(MASK, p) or text[p] == "\\"
                                 or text[p] in "-[" and (
                 glued_mk and not _LONG_OPTION.match(text, p - 1)
-                or m.group("gap") and _same_marker(text, m.start(), m.group("mk")) and not _OPTION.match(text, p))):
+                # ("-" glued to the value with no such marker on the flag's line: the value starts
+                # with it, unless it is a long option; it's x -docker ... \\\n-prefix' 'Lemon7)
+                or m.group("mk") == "-" and not m.group("gap") and p == m.start("mk")
+                and not _LONG_OPTION.match(text, p)
+                or m.group("gap") and _same_marker(text, m.start(), m.group("mk"), level) and not _OPTION.match(text, p))):
+            # (a value starting with a backslash is read as a shell word: \\Lemon7, \\ Lemon7, \\'Lemon7;
+            # a serialized line break or another continuation there is no word)
             # (after a diff marker a value may start with "-" or "[": +-Lemon7, +[Lemon7], + -Lemon7;
             # not an option: -docker ... \\\n  --other-flag, +docker ... \\\n+  -u admin)
             g = _serialized_word(text, p, level, sq)
@@ -697,6 +803,9 @@ _SERIALIZED_BREAK = re.compile(r"\\+(?:\\+r)?\\+n(?:[ \t+-]|\\+t)*")
 _MASK_GLUED = re.compile(r"[^\s\"'\\,;)\]}]|\\+u[0-9a-fA-F]{4}|\\*[\"'](?=[^\s\"'\\,;)\]}])")
 
 
+_MASK_QUOTE = re.compile(r"(?:\\{1,3}\"|')?")
+
+
 def _flag_value_span(text: str, w: _Word) -> tuple[int, int] | None:
     """The span to mask for word *w* following a credential flag (--password VALUE), or None for
     a word that is no value: an operator follows the flag, another option, a value already
@@ -707,8 +816,13 @@ def _flag_value_span(text: str, w: _Word) -> tuple[int, int] | None:
             or word.startswith(MASK) and not word[len(MASK):].strip(",.:;"):
         return None
     brk = _SERIALIZED_BREAK.match(text, w.start, w.end)
-    if brk and text.startswith(MASK, brk.end()) and not _MASK_GLUED.match(text, brk.end() + len(MASK), w.end):
-        # a serialized continuation whose value is already masked (\\\n-[REDACTED]; not \\\n+[REDACTED]":x")
+    # (the value may have been masked inside its opening quote: \\\n+\"[REDACTED] db)
+    mpos = brk.end() + len(_MASK_QUOTE.match(text, brk.end()).group()) if brk else 0
+    if brk and text.startswith(MASK, mpos) and not (
+            _MASK_GLUED.match(text, mpos + len(MASK), w.end)
+            and _serialized_word(text, mpos + len(MASK), 2 if "\\\\\\\\" in brk.group() else 1)):
+        # a serialized continuation whose value is already masked (\\\n-[REDACTED]; not \\\n+[REDACTED]":x"),
+        # nor followed by a gap between two strings in code (\\\n+[REDACTED]': 'next')
         return None
     q = w.quote[0] if w.quote else ""
     s, e = w.start, w.end

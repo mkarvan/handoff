@@ -65,19 +65,20 @@
   still run as a second pass.
 - `--redact` also applies to the transcript; strings inside JSON are redacted before they are
   serialized, and `key=\"value\"` assignments inside JSON text are caught too.
-- `--redact` masks quoted credential values (`password="two words"`, `"token": "a,b;c"`)
+- `--redact` masks quoted credential values (`password="two words"`)
   through their closing quote instead of stopping at the first space or separator, and masks
   string values stored under credential-named JSON keys (`{"password": ...}`) as a whole.
   A whole assignment inside shell quotes, as a shell-joined Codex argv item is written
-  (`env 'DB_PASSWORD=abc def' make`, `"--api-key=a b"`, `'K=it'"'"'s x'`), is masked through
+  (`env 'DB_PASSWORD=abc def' make`, `"--api-key=a b"`), is masked through
   its closing quote, and an argv item that is a whole assignment is masked after `=`, spaces
-  included. Quoted pieces glued to an unquoted value (`K=abc'def ghi'`) and backslash-escaped
-  spaces are part of the value. Unquoted values still end at whitespace; values shorter than 6
-  characters and quoted prose such as `"Password: at least 8 characters"` are left alone.
+  included. Quoted pieces glued to an unquoted credential value (`DB_PASSWORD=abc'def ghi'`) and
+  backslash-escaped spaces are part of the value. Unquoted values still end at whitespace; values
+  shorter than 6 characters (except separator values on config lines, below) and quoted prose such
+  as `"Password: at least 8 characters"` are left alone.
 - `--redact` reads shell scripts as shell words before the text patterns run (Codex `bash -lc`
   scripts, Claude Bash commands, commands echoed in output), so a credential value hidden
   behind quoting or separators is masked whole: `env 'DB_PASSWORD=abc'"'"' def' make`,
-  `DB_PASSWORD=abc,def`, `--password 'a b'`, nested `bash -lc '...'` and heredoc lines. Lines
+  `DB_PASSWORD=abc,def`, `--password 'two words'`, nested `bash -lc '...'` and heredoc lines. Lines
   with backslash-escaped quotes (a command shown in Python repr form, such as
   `['env \'DB_PASSWORD=abc\'"\'"\' def\' make']`) are also read unescaped, an unquoted value
   whose apostrophe opens a quote that is never closed (`DB_PASSWORD=abc' def`) is masked to the
@@ -86,8 +87,8 @@
 - `--redact` masks the whole value of a line that is only a credential assignment, as in a
   `.env` / config file or a diff of one, commas and semicolons included: `DB_PASSWORD=apple;pie`,
   `+DB_PASSWORD=one,two`, `export API_TOKEN=apple;pie`, `  password: apple;pie`, also when the
-  line is a quoted string in code. On such a line a value with a comma or semicolon between two
-  other characters is masked from 3 characters on (`+DB_PASSWORD=a;b`, `password: a;b`,
+  line is a quoted string in code. On such a line an unquoted value with a comma or semicolon
+  between two other characters is masked from 3 characters on (`+DB_PASSWORD=a;b`, `password: a;b`,
   `"password": a;b`); other values still need 6. Shell commands with a blank after `;`, such as
   `DB_PASSWORD=x; make test`, keep `; make test`; a short list under a bare `token` key, such as
   `token: one,two` or `token: a,b`, and a literal there such as `token: false,` are kept. Under any
@@ -100,25 +101,36 @@
   count as credential keys: `pwd`, `pass`, `passphrase`, `passcode`, `credentials`, also with a
   prefix (`mysql_pwd`, `DB_PASS`) or as a quoted YAML key (`"password": apple;pie`, also inside
   a quoted string), and so do `signing_key` and `session_key`; ordinary words (`passport`,
-  `bypass`, `PWD=/path`, `PASS: test-name`, `PASS: "suite one"`) are not, but `pass: "value"` at
+  `bypass`, `PWD=/path`, `PASS: test-name`, `PASS: "suite one"`) are not, but `pass: "Lemon7"` at
   the start of a line (also with an escaped quote inside: `pass: "abcdef\"more"`), `PASS: a;b`
-  (with a separator) and `PASS: "value"` (quoted, without blanks) are. Inside serialized JSON a
+  (with a separator) and `PASS: "Lemon7"` (quoted, without blanks, 6 characters or more) are. Inside serialized JSON a
   quote escaped for the shell inside a quoted value (`password: \"abcdef\\\"more\"`, once or
   twice serialized) no longer ends the value. A value on the line after a credential flag or an
   empty assignment continued with a backslash (`docker login --password \` / `  VALUE`, also
   with trailing blanks, CRLF, or escaped inside serialized JSON) is masked too, including quoted
-  values (also with an escaped quote inside), values starting with an escaped backslash in
-  serialized text, and added or removed diff lines (also indented, tab-indented, or with the
+  values (also with an escaped quote inside, or an empty or blank first quoted piece with more of
+  the word glued to it: `''Lemon7`, `" "Lemon7`, `' x'Lemon7`), values starting with a backslash
+  escape in serialized text (`\Lemon7`, `\ Lemon7`, `\'Lemon7`), and added or removed diff lines (also indented, tab-indented, or with the
   marker glued to the value, even when the value starts with `-`, `[`, a quoted piece or an
   earlier `[REDACTED]` with more of the value attached). In serialized text (once or twice
   serialized) the value is decoded and read as one shell word: escaped blanks, JSON unicode
-  escapes and every glued quoted piece are part of it, whatever the piece holds (`prefix\ x`,
-  `prefix"a b"`, `prefix" a"`, `prefix",a"`, `prefix''x`, `prefix" "x`, `prefix" !!!"`,
-  `prefix'\x'`, `prefix'"x"'`). The word still ends where code around the text takes over: at a
-  quote followed by a blank or by the end of the string, at a quoted piece holding only list or
-  operator punctuation between two strings (`abcdef', 'next'`, `abc' + 'def'`, `abc' -> 'def'`),
-  and at a blank-only single-quoted piece when a single quote was already open before the flag
-  (two quoted shell arguments). After a diff marker and a blank a value may also start with `-`
+  escapes and glued quoted pieces are part of it (`prefix\ x`, `prefix"a b"`, `prefix" a"`,
+  `prefix",a"`, `prefix''x`, `prefix" "x`, `prefix" !!!"`, `prefix'\x'`, `prefix'"x"'`, and
+  punctuation-only pieces such as `prefix','x`, `prefix' + 'x` when no following quote
+  looks like the end of a string in code). The word
+  still ends where code around the text appears to take over: at a quote closing the string the
+  text is in, at a quoted piece that holds only list or operator punctuation when the same quote
+  comes again later on the same decoded line and plausibly closes the next string in code (not
+  glued to a word, with no comment or `&&` / `||` command before it, and followed by list
+  or argument punctuation or the end of the string, or by a blank after a gap that holds blanks;
+  the next string in code: `abcdef', 'next'`,
+  `abc' + 'def'`, `abc' -> 'def'`, `abcdef': 'value'`), or when a credential assignment follows it, and
+  at a blank-only single-quoted piece when a single quote is open before the flag on its line,
+  read with shell quoting (two quoted shell arguments; an apostrophe inside double quotes, as in
+  `echo "don't"`, between two letters, as in `it's`, or a trailing possessive before a blank,
+  as in `users' docker`, does not count). A later quote followed by `]`, `,`, `)`, `}` or
+  similar (or a later command or argument that starts with a quote, such as `; echo '/tmp'` or `| grep '.*'`) can still be mistaken for such a closing quote, so a serialized `prefix','Lemon7!xQ db]'` or `prefix','Lemon7!xQ db']`
+  still leaks its tail (see README Limitations). After a diff marker and a blank a value may also start with `-`
   or `[`, and a mixed-case word such as `--Lemon7xQ` is not taken for an option. Literal
   backslashes in plain config values and in quoted assignments (`"DB_PASSWORD=abc\new-pass"`)
   stay part of the masked value. Credential key matching no longer slows down quadratically on

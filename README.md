@@ -165,7 +165,7 @@ report generation, `--tool` picks which agent's *logs* to read.)
 | `--no-git` | Skip `git status` / `git diff`. `git rev-parse --show-toplevel` still runs so sessions anywhere in the repo match. |
 | `--list` | List sessions for this repo (`--all`: every project) and exit. Does not collect git status/diffs. |
 | `--hook` | Hook mode (see below). |
-| `--redact` | Mask common secrets before rendering: Anthropic (`sk-ant-…`), OpenAI (`sk-…`, `sk-proj-…`), GitHub (`ghp_…`, `github_pat_…`), AWS access key ids and `aws_secret_access_key=…`, Slack, Google and GitLab tokens, JWTs, `Bearer …`/`Authorization:` values, private-key blocks, URL passwords, and `*api_key=` / `*token=` / `*secret=` / `*password=` assignments (also `pwd`, `pass`, `passphrase`, `passcode` and `credentials` keys) (quoted values and shell-quoted assignments such as `'DB_PASSWORD=a b'` are masked whole; shell commands are split into shell words first, so a value hidden behind shell quoting such as `env 'DB_PASSWORD=it'"'"'s x' make` or `DB_PASSWORD=abc,def` is masked whole too, also when the command appears backslash-escaped in output; a line that is only a config assignment, such as `+DB_PASSWORD=apple;pie` in a diff or `.env`, has its whole value masked (also `pwd`, `pass`, `passphrase`, `passcode`, `credentials`, `signing_key` and `session_key` keys, and literals followed by a separator such as `DB_PASSWORD=false;` or `DB_PASSWORD = false,`), and so does a value on the line after `--password \`). Assigned values shorter than 6 characters are usually left alone (a trailing `,` or `;` counts toward the length except under a bare `token` key). Codex argument lists are masked item by item before they are joined into a command, and in decoded JSON a string stored under a credential-named key (for example a password field) is masked whole. Matches become `[REDACTED]`. Pattern-based and best effort: some edge cases are not caught (see Limitations). Off by default. Also applies to the `--full` transcript. |
+| `--redact` | Mask common secrets before rendering: Anthropic (`sk-ant-…`), OpenAI (`sk-…`, `sk-proj-…`), GitHub (`ghp_…`, `github_pat_…`), AWS access key ids and `aws_secret_access_key=…`, Slack, Google and GitLab tokens, JWTs, `Bearer …`/`Authorization:` values, private-key blocks, URL passwords, and assignments to credential keys: `*api_key`, `*token`, `*secret`, `*password`, `passwd`, and the aliases `pwd`, `pass`, `passphrase`, `passcode`, `credentials`, `signing_key` and `session_key` (not ordinary words such as `passport` or `PWD=/path`). Coverage: quoted values (`password="two words"`) are masked through their closing quote; shell commands are split into shell words first, so values hidden behind shell quoting (`env 'DB_PASSWORD=abc'"'"' def' make`, `DB_PASSWORD=abc,def`, `DB_PASSWORD=abc'def ghi'`) are usually masked whole, also when the command appears backslash-escaped in output; a line that is only a config assignment (`+DB_PASSWORD=apple;pie` in a diff or `.env`, also with spaces around `=`) has its whole value masked, including literals followed by a separator (`DB_PASSWORD=false;`, `DB_PASSWORD = false,`); a value on the line after a credential flag continued with a backslash (`--password \`) is masked, including in JSON-serialized text and on diff lines. Assigned values shorter than 6 characters are usually left alone (in an unquoted config value with a comma or semicolon between two other characters the minimum is 3). A trailing `,` or `;` counts toward the length except under a bare `token` key. Codex argument lists are masked item by item before they are joined into a command (the item after a credential flag such as `--password` is masked whole, whatever its length), and in decoded JSON a string stored under a credential-named key is masked whole. Matches become `[REDACTED]`. Pattern-based and best effort: some edge cases are not caught and some ordinary text is masked (see Limitations). Off by default. Also applies to the `--full` transcript. |
 | `--full` | Also write a readable full transcript next to the output: `<stem>-transcript<suffix>` (`HANDOFF.md` → `HANDOFF-transcript.md`). See below. |
 | `--transcript-max-output N` | With `--full`: max characters kept per tool output in the transcript (default 4000; `0` = unlimited; `N` must be 0 or more). Longer outputs keep head and tail with an "omitted" marker. |
 
@@ -448,29 +448,47 @@ setup is not covered by handoff's tests.
 - Secret redaction is opt-in (`--redact`) and pattern-based: it masks well-known credential
   formats and obvious `key=value` / `key: value` assignments, not every secret a log can
   contain. Always review redacted files before sharing them. Known limits:
-  - **Values shorter than 6 characters** are usually left alone (`DB_PASSWORD=abcde`), as are
-    literals without a separator (`DB_PASSWORD=false`). `password: none,`, `password: nil,`
-    and Python's `password=None,` also stay readable.
-  - **Still leak** (these already leaked before this branch's redaction work): `PASS: value` with no separator
-    (`PASS: Lemon7xQ`) and `PASS: "quoted"`; a quoted value under a bare `pass:` key when it
-    contains an escaped quote (`pass: "abcdef\"Lemon7"`); a literal followed by a separator
-    and then more text (`password: true, extra`); and, after `--password \` continued on the
-    next line, a value that looks like a lower-case option (`--lemon7xq`) or, in serialized
-    text, one that starts with a backslash escape.
-  - **Still leak** (regressions against the first 0.3.0 commit, not against 0.2.0): in
-    JSON-serialized text, a value on the line after `--password \` on an added or removed
-    diff line can leak its tail when a glued quoted piece is empty or holds only a blank or
-    punctuation (`prefix" "Lemon7`, `prefix''Lemon7`, `prefix" !!!@#$%"`), when a
-    single-quoted piece starts with a backslash or a double quote, or when a single-quoted
-    piece after an earlier `[REDACTED]` holds a double quote.
+  - **Short values**: assigned values shorter than 6 characters are usually left alone
+    (`DB_PASSWORD=abcde`, `'DB_PASSWORD=a b'`), as are literals without a separator
+    (`DB_PASSWORD=false`). `password: none,`, `password: nil,` and Python's `password=None,`
+    also stay readable. On a line that is only an unquoted config assignment, a value with a
+    comma or semicolon between two other characters is masked from 3 characters on
+    (`DB_PASSWORD=a;b`). Short values are masked regardless of length in two places: the item
+    after a credential flag in a Codex argument list, and a string stored under a
+    credential-named key in decoded JSON.
+  - **Still leak** (these already leaked in the first 0.3.0 commit and in 0.2.0):
+    `PASS: Lemon7xQ` (a bare `PASS:` value with no separator) and `PASS: "two words"`; a short
+    quoted value such as `password: "a;b"`; a short quoted value after a flag in ordinary text,
+    such as `--password 'a b'`; other short assignments such as `DB_PASSWORD=abcde`; an
+    unquoted multiword value whose first word is short (`password: apple pie`); and, after
+    `--password \` continued on the next line, a value that looks like a lower-case option
+    (`--lemon7xq`, `-abcdefgh`), or an unquoted multiword value (`apple;pie extra`).
+  - **Still leak** (regressions against the first 0.3.0 commit, which masked them; 0.2.0 leaked them too): in
+    JSON-serialized text (once or twice serialized), a value on the line after `--password \` that is followed by a glued quoted piece
+    holding only punctuation can leak its tail when the same quote appears again later in a way
+    that looks like the end of a string in code. That later quote may instead open a later
+    argument. Examples that leak the part after the glued piece: `prefix','Lemon7!xQ db]'`,
+    `prefix','Lemon7!xQ db']`, `prefix','Lemon7!xQ db,'`, `prefix';'Lemon7!xQ db)'`, the same
+    text inside an outer single-quoted string (`'… prefix','Lemon7!xQ db'`), and later commands
+    or arguments that start with a quote, such as `prefix','Lemon7!xQ db; echo '/tmp'`,
+    `prefix','Lemon7!xQ db | grep '.*'` and `prefix','Lemon7!xQ db '--help'`. Later quotes in a
+    comment (`# don't`), in `&& echo 'ok'`, in a later quoted argument such as `'z'`, or on a
+    later line are masked now.
+  - **Still leak** (older gap): a possessive apostrophe followed by punctuation before the
+    command, such as `users': ` or `users', ` before a continued `--password` whose value
+    starts with a blank quoted piece.
   - **Ordinary text that gets masked**: `pass: success`, `pwd: /home/alice/project`,
     `credentials: missing`, `credential: expired`, `credentials` keys holding a file path
     (`GOOGLE_APPLICATION_CREDENTIALS=/home/box/creds.json`), `api_key: false,`,
-    `PASS: test-suite.sh,`, `pass: "all checks passed"`, and any `signing_key` or
-    `session_key` value of 6 or more characters. A serialized `"DB_PASSWORD=abcdef\nmake test"`
-    also masks `make test`.
+    `PASS: test-suite.sh,`, `pass: "all checks passed"`, `PASS: "TestLogin"`, short lists under
+    other credential keys (`PASS: x,y`, `api_key: a,b`, `secret_key: 1,2,3`), and any
+    `signing_key` or `session_key` value of 6 or more characters. A serialized
+    `"DB_PASSWORD=abcdef\nmake test"` also masks `make test`, and a serialized continued
+    `abcdef" "next` can take the adjacent `next` into the masked value. Since round 21, a serialized continued `abcdef','next' and more`, `abcdef','next' if x else 'other'` or `abcdef', 'next && more']` can also lose the adjacent `next` (the first 0.3.0 commit lost it too; rounds 14-20 kept it).
   - **Kept readable on purpose**: `token: one,two`, `token: 1,2,3,4` and `token: false,` under a
     bare `token` key (short lists or literals, not secrets).
+  - `--redact` masks what handoff writes. The raw `.jsonl` session logs are never modified or
+    redacted. With `--full`, review both `HANDOFF.md` and `HANDOFF-transcript.md` before sharing.
 - Log formats are internal and change between releases. Parsing targets Claude Code 2.1.x
   and Codex rollouts from the legacy event format up to 0.170 (`item_completed` items).
   Unknown or malformed lines are skipped instead of failing. Stored tool output is bounded
