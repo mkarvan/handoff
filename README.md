@@ -463,20 +463,36 @@ setup is not covered by handoff's tests.
     unquoted multiword value whose first word is short (`password: apple pie`); and, after
     `--password \` continued on the next line, a value that looks like a lower-case option
     (`--lemon7xq`, `-abcdefgh`), or an unquoted multiword value (`apple;pie extra`).
-  - **Still leak** (regressions against the first 0.3.0 commit, which masked them; 0.2.0 leaked them too): in
-    JSON-serialized text (once or twice serialized), a value on the line after `--password \` that is followed by a glued quoted piece
-    holding only punctuation can leak its tail when the same quote appears again later in a way
-    that looks like the end of a string in code. That later quote may instead open a later
-    argument. Examples that leak the part after the glued piece: `prefix','Lemon7!xQ db]'`,
-    `prefix','Lemon7!xQ db']`, `prefix','Lemon7!xQ db,'`, `prefix';'Lemon7!xQ db)'`, the same
-    text inside an outer single-quoted string (`'… prefix','Lemon7!xQ db'`), and later commands
-    or arguments that start with a quote, such as `prefix','Lemon7!xQ db; echo '/tmp'`,
-    `prefix','Lemon7!xQ db | grep '.*'` and `prefix','Lemon7!xQ db '--help'`. Later quotes in a
-    comment (`# don't`), in `&& echo 'ok'`, in a later quoted argument such as `'z'`, or on a
-    later line are masked now.
-  - **Still leak** (older gap): a possessive apostrophe followed by punctuation before the
-    command, such as `users': ` or `users', ` before a continued `--password` whose value
-    starts with a blank quoted piece.
+  - **Still leak** (regressions against the first 0.3.0 commit, which masked the forms with a `+`
+    or `-` diff marker; 0.2.0 leaked them too, and so did the first 0.3.0 commit for most forms
+    without a marker): in JSON-serialized text (once or twice serialized), a value on the line
+    after `--password \` that is followed by a glued quoted piece holding only punctuation
+    (`','`, `':'`, `', '`, `' + '`, …) can leak the part after that piece when a later quote looks
+    like the end of a string in code. All of these forms read like code in which that later quote
+    closes a following string, so they leak the part after the glued piece:
+    - the text ends right after that later quote: `prefix','Lemon7!xQ db'`,
+      `prefix':'Lemon7!xQ db'`, `prefix', 'Lemon7!xQ db'`, `prefix' + 'Lemon7!xQ db'`;
+    - the later quote is followed by `,`, `;` or `.`: `prefix','Lemon7!xQ db',`,
+      `prefix','Lemon7!xQ db';`, `prefix','Lemon7!xQ db'.`;
+    - another string or more text follows it: `prefix','Lemon7!xQ db', 'x'`,
+      `prefix', 'Lemon7!xQ db', 'x'`, `prefix', 'Lemon7!xQ db' more`;
+    - the suffix is a single word: `prefix','Lemon7!xQ'`, `prefix', 'Lemon7!xQ']`;
+    - a later quoted option value, assignment or redirection:
+      `prefix','Lemon7!xQ db; curl --output='/tmp'`, `prefix','Lemon7!xQ db foo='/tmp'`,
+      `prefix','Lemon7!xQ db; echo >'/tmp'`;
+    - `prefix','Lemon7!xQ db']` when a `[` earlier on the line is still open.
+
+    These are masked now: the same text ending in `]'`, `,'` or `)'`
+    (`prefix','Lemon7!xQ db]'`, `prefix','Lemon7!xQ db']`, `prefix','Lemon7!xQ db,'`,
+    `prefix';'Lemon7!xQ db)'`), the same text inside an outer single-quoted string
+    (`'… prefix','Lemon7!xQ db'`), later commands or arguments that start with a quote
+    (`prefix','Lemon7!xQ db; echo '/tmp'`, `prefix','Lemon7!xQ db | grep '.*'`,
+    `prefix','Lemon7!xQ db '--help'`), and later quotes in a comment (`# don't`), in `&& echo 'ok'`,
+    in a later quoted argument such as `'z'`, or on a later line.
+  - **Still leak** (older gap, also in the first 0.3.0 commit and in 0.2.0): a possessive
+    apostrophe followed by punctuation other than `,` `:` `;` `.` `!` `?`, before the command, such
+    as `users') `, `users'] ` or `users'... `, before a continued `--password` whose value starts
+    with a blank quoted piece. `users': ` and `users', ` are masked now.
   - **Ordinary text that gets masked**: `pass: success`, `pwd: /home/alice/project`,
     `credentials: missing`, `credential: expired`, `credentials` keys holding a file path
     (`GOOGLE_APPLICATION_CREDENTIALS=/home/box/creds.json`), `api_key: false,`,
@@ -484,7 +500,13 @@ setup is not covered by handoff's tests.
     other credential keys (`PASS: x,y`, `api_key: a,b`, `secret_key: 1,2,3`), and any
     `signing_key` or `session_key` value of 6 or more characters. A serialized
     `"DB_PASSWORD=abcdef\nmake test"` also masks `make test`, and a serialized continued
-    `abcdef" "next` can take the adjacent `next` into the masked value. Since round 21, a serialized continued `abcdef','next' and more`, `abcdef','next' if x else 'other'` or `abcdef', 'next && more']` can also lose the adjacent `next` (the first 0.3.0 commit lost it too; rounds 14-20 kept it).
+    `abcdef" "next` can take the adjacent `next` into the masked value. A serialized continued
+    `abcdef','next' and more`, `abcdef','next' if x else 'other'` or `abcdef', 'next && more']`
+    can also lose the adjacent `next` (since an earlier hardening round; the first 0.3.0 commit
+    lost it too). Because of the later-quote handling above, a serialized continued code string
+    whose following string fails the same checks can lose that string's first word, for example
+    `abcdef','next item']`, `abcdef','next item')`, `abcdef','next item,'`, `abcdef'='next item'`
+    or `abcdef', 'next item'; echo ok`, which render as `[REDACTED] item']` and similar.
   - **Kept readable on purpose**: `token: one,two`, `token: 1,2,3,4` and `token: false,` under a
     bare `token` key (short lists or literals, not secrets).
   - `--redact` masks what handoff writes. The raw `.jsonl` session logs are never modified or

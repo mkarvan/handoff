@@ -128,9 +128,31 @@
   at a blank-only single-quoted piece when a single quote is open before the flag on its line,
   read with shell quoting (two quoted shell arguments; an apostrophe inside double quotes, as in
   `echo "don't"`, between two letters, as in `it's`, or a trailing possessive before a blank,
-  as in `users' docker`, does not count). A later quote followed by `]`, `,`, `)`, `}` or
-  similar (or a later command or argument that starts with a quote, such as `; echo '/tmp'` or `| grep '.*'`) can still be mistaken for such a closing quote, so a serialized `prefix','Lemon7!xQ db]'` or `prefix','Lemon7!xQ db']`
-  still leaks its tail (see README Limitations). After a diff marker and a blank a value may also start with `-`
+  also after punctuation, as in `users' docker`, `users': docker` or `users', docker`, does not
+  count). A later quote that more likely opens a later shell argument or command, or ends an
+  enclosing string, is not such a closing quote: the next string must not end in a blank or in
+  closing punctuation (`db; echo '/tmp'`, `db | grep '.*'`, `db '--help'`, `db]'`, `db,'`, `db)'`),
+  and one holding a blank must not be followed by a closing bracket that no bracket opened
+  before it on the line (`db']`, `db')`; `['--password \
+  abcdef', 'next item']` keeps), by
+  list punctuation other than before another string or inside such a bracket, or, with a single
+  quote open before the flag, by the end of the string (`'... prefix','Lemon7!xQ db'`); it must
+  also follow a gap holding blanks or a `,` / `:` one (not `prefix'='Lemon7!xQ db'`,
+  `prefix';'Lemon7!xQ db'`). The text before the blank is then masked as more of the value.
+  Ambiguous forms remain: a serialized `prefix','Lemon7!xQ db'`, `prefix':'Lemon7!xQ db'`,
+  `prefix', 'Lemon7!xQ db'` or `prefix' + 'Lemon7!xQ db'` ending the string with no quote open
+  before the flag; the same followed by `,`, `;` or `.` (`prefix','Lemon7!xQ db',`,
+  `prefix','Lemon7!xQ db';`); another string or more text after it
+  (`prefix','Lemon7!xQ db', 'x'`, `prefix', 'Lemon7!xQ db', 'x'`); a one-word suffix such as
+  `prefix','Lemon7!xQ'` or `prefix', 'Lemon7!xQ']`; a later quoted option value, assignment or
+  redirection (`prefix','Lemon7!xQ db; curl --output='/tmp'`, `prefix','Lemon7!xQ db; echo >'/tmp'`);
+  or `prefix','Lemon7!xQ db']` with a `[` still open earlier on the line. Each reads like code
+  with a next string and still shows `Lemon7!xQ` (see README Limitations). The possessive fix covers
+  `,` `:` `;` `.` `!` `?` followed by a blank; other punctuation after a possessive
+  (`users') `, `users'] `) still leaks. Conversely, serialized continued code whose following
+  string fails the same checks can lose that string's first word, for example
+  `abcdef','next item']`, `abcdef','next item')`, `abcdef','next item,'`, `abcdef'='next item'`
+  or `abcdef', 'next item'; echo ok`. After a diff marker and a blank a value may also start with `-`
   or `[`, and a mixed-case word such as `--Lemon7xQ` is not taken for an option. Literal
   backslashes in plain config values and in quoted assignments (`"DB_PASSWORD=abc\new-pass"`)
   stay part of the masked value. Credential key matching no longer slows down quadratically on

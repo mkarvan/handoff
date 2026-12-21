@@ -252,7 +252,8 @@ class _Serialized:
         return self.chars[k]
 
 
-def _serialized_word(text: str, p: int, level: int, open_sq: bool = False) -> tuple[int, int] | None:
+def _serialized_word(text: str, p: int, level: int, open_sq: bool = False,
+                     brackets: str = "") -> tuple[int, int] | None:
     """The shell word starting at *p* in text serialized *level* times: (its source end, how
     many characters of the word it holds, not counting quoting and escaping), or None for no
     word.
@@ -310,7 +311,7 @@ def _serialized_word(text: str, p: int, level: int, open_sq: bool = False) -> tu
             inner = "".join(s.chars[k + 1:j])
             # (a piece opening with other operator punctuation may be such a gap too: abcdef': 'next')
             gap = (lead or nxt in _GAP_START) and closed and bool(_CODE_GAP.fullmatch(inner)) \
-                and (_string_follows(s, j + 1, c, " " in inner or "\t" in inner)
+                and (_string_follows(s, j + 1, c, " " in inner or "\t" in inner, open_sq, brackets, inner)
                      or _assign_follows(s, j + 1))
             if gap or lead and (not closed or open_sq and c == "'" and not inner.strip(" \t")):
                 break  # (a closing quote: abcdef' db, abcdef', 'next', abcdefgh"})
@@ -324,14 +325,27 @@ def _serialized_word(text: str, p: int, level: int, open_sq: bool = False) -> tu
     return (s.ends[k - 1], count) if k else None
 
 
-def _string_follows(s: _Serialized, j: int, quote: str, spaced: bool = False) -> bool:
+def _string_follows(s: _Serialized, j: int, quote: str, spaced: bool = False, open_sq: bool = False,
+                    brackets: str = "", gap: str = ",") -> bool:
     """Whether a string in code plausibly starts at index *j* of *s*, after a gap between two
     strings (abcdef', 'next'; abc': 'value'; ['abc','def']): the next *quote* on the same decoded
     line closes it. That quote must end a string: not be glued to a word (don't, 'ok', 'z'), and
     after a gap without blanks (',') be followed by list punctuation or the end of the string the
     text is in, a blank only after a gap with blanks (abc', 'next' and). A string holding a
     comment or another command (Lemon7 db # it, Lemon7 db && echo) is no next string. A shell
-    word glued to a quoted piece (prefix','Lemon7!xQ db # don't) has no such quote."""
+    word glued to a quoted piece (prefix','Lemon7!xQ db # don't) has no such quote.
+
+    The quote must plausibly close a string, not open a later shell argument or command, nor
+    end an enclosing quoted string (with *open_sq*, a single quote left open before the flag):
+      - a string ending in a blank or in closing punctuation is none (prefix','Lemon7!xQ db; echo
+        '/tmp', db | grep '.*', db '--help', db]', db,', db)');
+      - a string holding a blank follows only a gap with blanks or a "," / ":" one (*gap*: not
+        prefix'='Lemon7!xQ db', prefix';'Lemon7!xQ db');
+      - a string holding a blank is none when its quote is followed by a closing bracket that
+        no bracket opened before it on the line (*brackets*: the brackets before the flag) closes
+        (prefix','Lemon7!xQ db'], db')), by list punctuation other than before another string or
+        inside such a bracket (db',), or, with *open_sq*, ends the text ('... prefix','Lemon7!xQ
+        db'); the text before the blank is then more of the shell word."""
     if not j or s.get(j - 1) is None:
         return False
     k = s.ends[j - 1]
@@ -347,10 +361,48 @@ def _string_follows(s: _Serialized, j: int, quote: str, spaced: bool = False) ->
     inner = "".join(t.chars[:i])
     if " #" in inner or "\t#" in inner or "&&" in inner or "||" in inner:
         return False
+    if inner[-1:] in (" ", "\t", ",", ";", ")", "]", "}"):
+        return False
+    blank = " " in inner or "\t" in inner
+    if blank and not spaced and gap.strip(" \t") not in (",", ":"):
+        return False  # (only a list or dict gap comes before a string with blanks: not prefix'='Lemon7!xQ db')
     d = t.get(i + 1)
-    if d is None or d in "\r\n" or d == _RAW_QUOTE or d in ",;:)]}*+%.=[|&<>/-":
+    end = d is None or d in "\r\n" or d == _RAW_QUOTE
+    if blank and end and open_sq and quote == "'":
+        return False
+    if blank and d is not None and d in ")]}":
+        # (only when it closes a bracket opened before: ['--password \\\n  abcdef', 'next item'];
+        # abcdef'), ('next item'))
+        if not _open_bracket(brackets + "".join(s.chars[:j]) + inner, d):
+            return False
+    if blank and d is not None and d in ",;":
+        # (only before another string: abcdef', 'next item', 'x'; or inside a bracket opened before)
+        rest = t.get(i + 2)
+        n = i + 2
+        while rest is not None and rest in " \t":
+            n += 1
+            rest = t.get(n)
+        seen = brackets + "".join(s.chars[:j]) + inner
+        if rest not in ("'", '"', _RAW_QUOTE) and not any(_open_bracket(seen, cl) for cl in _OPENER):
+            return False
+    if end or d in ",;:)]}*+%.=[|&<>/-":
         return True
     return spaced and d in " \t"
+
+
+_OPENER = {")": "(", "]": "[", "}": "{"}
+
+
+def _open_bracket(seen: str, closer: str) -> bool:
+    """Whether *seen* leaves a bracket open that *closer* closes; a closer with no opener before
+    it in *seen* is ignored (abcdef'), ('next item': the "(" in the gap is open)."""
+    depth = 0
+    for ch in seen:
+        if ch == _OPENER[closer]:
+            depth += 1
+        elif ch == closer:
+            depth = max(0, depth - 1)
+    return depth > 0
 
 
 def _assign_follows(s: _Serialized, j: int) -> bool:
@@ -387,10 +439,13 @@ def _line_start(text: str, flag: int, level: int) -> int:
     return start
 
 
-def _apostrophe(nxt: str | None) -> bool:
-    """Whether a single quote after a letter or digit, followed by *nxt*, is an apostrophe in
-    prose rather than an opening quote: between two letters (it's, don't) or a trailing
-    possessive followed by a blank or the end of the text (users' docker ...)."""
+def _apostrophe(nxt: str | None, after: str | None = None) -> bool:
+    """Whether a single quote after a letter or digit, followed by *nxt* (and *after* that), is
+    an apostrophe in prose rather than an opening quote: between two letters (it's, don't) or a
+    trailing possessive followed by a blank or the end of the text (users' docker ...), also
+    with punctuation before that blank (users': docker ..., users', docker ...)."""
+    if nxt is not None and nxt in ",:;.!?":
+        return after is None or after in " \t\r\n" or after == _RAW_QUOTE
     return nxt is None or nxt.isalnum() or nxt in " \t\r\n" or nxt == _RAW_QUOTE
 
 
@@ -420,10 +475,30 @@ def _open_single_quote(text: str, flag: int, level: int) -> bool:
             state = "" if c == '"' else state
         elif c == '"':
             state = c
-        elif c == "'" and not (k and s.chars[k - 1].isalnum() and _apostrophe(s.get(k + 1))):
+        elif c == "'" and not (k and s.chars[k - 1].isalnum() and _apostrophe(s.get(k + 1), s.get(k + 2))):
             state = c
         k += 1
     return state == "'"
+
+
+def _line_brackets(text: str, flag: int, level: int) -> str:
+    """The brackets before *flag* on its serialized line, decoded, since the start of the string
+    the text is in (an unescaped double quote resets): ['--password \\\n  abcdef', 'next item']
+    opens a list whose closing bracket may follow a later string."""
+    start = _line_start(text, flag, level)
+    s = _Serialized(text, start, level)
+    out: list[str] = []
+    k = 0
+    while True:
+        c = s.get(k)
+        if c is None or s.ends[k] > flag:
+            break
+        if c == _RAW_QUOTE:
+            out = []
+        elif c in "([{)]}":
+            out.append(c)
+        k += 1
+    return "".join(out)
 
 
 # Blanks in serialized text: real ones or a serialized tab ("\t", "\\t" when serialized twice).
@@ -543,6 +618,7 @@ def _mask_escaped_continuations(text: str) -> str:
         p = m.end()
         level = 2 if m.group("l2") else 1  # how many times the text was serialized
         sq = _open_single_quote(text, m.start(), level)
+        brackets = _line_brackets(text, m.start(), level)
         # a diff marker glued to the value: consumed only when the flag's line has the same one
         glued_mk = bool(m.group("mk")) and not m.group("gap")
         if glued_mk and not _same_marker(text, m.start(), m.group("mk"), level):
@@ -555,13 +631,14 @@ def _mask_escaped_continuations(text: str) -> str:
             value = text[v0:v1]
             if not text.startswith(opener, v1) and re.match(re.escape(MASK) + r"(?:[ \t]|$)", value):
                 continue  # masked already, with the quoted piece glued to it ("abc "Lemon7 db -> "[REDACTED] db)
-            glued = _serialized_word(text, v1 + len(opener), level, sq) if text.startswith(opener, v1) else None
+            glued = _serialized_word(text, v1 + len(opener), level, sq, brackets) if text.startswith(opener, v1) else None
             size = len(value.replace("\\", "").strip())
             if glued:  # more of the same shell word after the closing quote ("abcdef"Lemon7, ''Lemon7)
                 # the whole word counts ("abc "Lemon7, " "Lemon7, ' x'Lemon7); not ' + ' between two
                 # strings in code, nor a blank between two quoted arguments
                 code = value[:1] in (" ", "\t") and (
-                    _CODE_GAP.fullmatch(value) and _string_follows(_Serialized(text, v1, level), 1, opener[-1], True)
+                    _CODE_GAP.fullmatch(value) and _string_follows(_Serialized(text, v1, level), 1, opener[-1], True, sq,
+                                                         brackets)
                     or sq and opener == "'" and not value.strip(" \t"))
                 if not code:
                     size = len(value.replace("\\", "")) + glued[1]
@@ -584,7 +661,7 @@ def _mask_escaped_continuations(text: str) -> str:
             # a serialized line break or another continuation there is no word)
             # (after a diff marker a value may start with "-" or "[": +-Lemon7, +[Lemon7], + -Lemon7;
             # not an option: -docker ... \\\n  --other-flag, +docker ... \\\n+  -u admin)
-            g = _serialized_word(text, p, level, sq)
+            g = _serialized_word(text, p, level, sq, brackets)
             if g and text[p:g[0]] == MASK:
                 continue  # already masked: exactly "[REDACTED]" ("[REDACTED]-Lemon7" is not, and is masked whole)
             if g and g[1] >= MIN_VALUE:
@@ -820,9 +897,12 @@ def _flag_value_span(text: str, w: _Word) -> tuple[int, int] | None:
     mpos = brk.end() + len(_MASK_QUOTE.match(text, brk.end()).group()) if brk else 0
     if brk and text.startswith(MASK, mpos) and not (
             _MASK_GLUED.match(text, mpos + len(MASK), w.end)
-            and _serialized_word(text, mpos + len(MASK), 2 if "\\\\\\\\" in brk.group() else 1)):
+            and _serialized_word(text, mpos + len(MASK), 2 if "\\\\\\\\" in brk.group() else 1, brackets="([{")):
         # a serialized continuation whose value is already masked (\\\n-[REDACTED]; not \\\n+[REDACTED]":x"),
-        # nor followed by a gap between two strings in code (\\\n+[REDACTED]': 'next')
+        # nor followed by a gap between two strings in code (\\\n+[REDACTED]': 'next'). (This view
+        # of the text may have lost the brackets opened before, as in a JSON object's members, while
+        # keeping its closing one: any closing bracket is taken as closing one; the continuation
+        # pass checked the brackets on the text itself.)
         return None
     q = w.quote[0] if w.quote else ""
     s, e = w.start, w.end

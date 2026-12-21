@@ -173,9 +173,14 @@ def test_b2_rendering(tmp_path: Path, pre: str, piece: str, twice: bool) -> None
 
 # ------------------------------------------------------------------ guards: code and arguments stay readable
 
+# (round 22: a next string holding a blank whose quote is followed by a closing bracket that no
+# bracket opened before it closes, abcdefgh','next item'], reads the same as a password suffix
+# followed by a later argument, prefix','Lemon7!xQ db'], and loses its first word; see
+# test_review20.py::test_multiword_string_before_unopened_bracket)
 GUARDS = [f"abcdefgh{q}{gap}{q}next item{q}{end}" for q in "'\""
           for gap in (", ", ",", ": ", ":", " + ", " -> ", "), (", " || ", " = ")
-          for end in ("", ")", "]", ", 'x'", " and more") if gap.strip() != gap or end != " and more"]
+          for end in ("", ")", "]", ", 'x'", " and more") if gap.strip() != gap or end != " and more"
+          if end not in (")", "]") or gap == "), (" and end == ")"]
 
 
 @pytest.mark.parametrize("text", _cases(GUARDS))
@@ -199,7 +204,7 @@ def test_code_kept_exactly(text: str, expected: str) -> None:
 
 
 def test_code_kept_in_rendering(tmp_path: Path) -> None:
-    _kept(tmp_path, J("+docker login --password \\\n+abcdef','next item']"), "next item")
+    _kept(tmp_path, J("+docker login --password \\\n+abcdef','next item', 'x']"), "next item")
     _kept(tmp_path, J("+docker login --password \\\n+abcdefgh db && echo 'ok'"), "echo 'ok'")
     _kept(tmp_path, J("users' docker login --password \\\n  abcdefgh db # don't"), "# don't")
 
